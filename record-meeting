@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Record system audio (what you hear) + mic (what you say) into one .m4a.
-# Usage: record-meeting [-k] [-t] [-l] [-m] [-N] [-S | -s N] [name]
+# Usage: record-meeting [-k] [-t] [-l] [-m] [-M] [-N] [-S | -s N] [name]
 #   -k    also keep separate tracks (<name>.system.m4a / <name>.mic.m4a)
 #   -t    transcribe with whisper.cpp after recording (<name>.txt, You/Them labels)
 #   -l    live subtitles while recording (whisper-server); log kept as <name>.live.txt
 #   -m    start with the mic muted (toggle with x)
+#   -M    don't sync the recorder's mute with Zoom / Teams / Meet
 #   -N    no noise reduction on the mic track (on by default)
 #   -S    with -t: split remote speakers into Them 1, Them 2, ... (slow: ~1 min per min of audio)
 #   -s N  same as -S but with a known number of remote speakers (more accurate)
 #        record-meeting --recover              finish interrupted recordings
 #        record-meeting --setup-diarization    install the optional speaker-separation add-on
-# While recording: [m] mic, [x] mute, [o] output, [b] bookmark, [q]/Ctrl-C stop.
+# While recording: [m] mic, [x] mute, [s] mute sync on/off, [o] output, [b] bookmark, [q]/Ctrl-C stop.
 # Vocabulary hints for whisper: ~/.config/meeting-recorder/vocab.txt (one term per line)
 # Env: MEETING_RECORDINGS_DIR (default ~/Recordings/Meetings)
 #      WHISPER_LANG (default auto), WHISPER_MODEL (default large-v3-turbo-q5_0),
@@ -201,8 +202,8 @@ case "${1:-}" in
   --help) usage; exit ;;
 esac
 
-KEEP=0 TRANSCRIBE=0 LIVE=0 SPEAKERS="" DENOISE=1 MUTED=0 DIARIZE=0
-while getopts "ktlmNSs:h" opt; do
+KEEP=0 TRANSCRIBE=0 LIVE=0 SPEAKERS="" DENOISE=1 MUTED=0 DIARIZE=0 MUTESYNC=1
+while getopts "ktlmMNSs:h" opt; do
   case $opt in
     k) KEEP=1 ;;
     t) TRANSCRIBE=1 ;;
@@ -210,6 +211,7 @@ while getopts "ktlmNSs:h" opt; do
     s) SPEAKERS="$OPTARG"; DIARIZE=1 ;;
     S) DIARIZE=1 ;;
     m) MUTED=1 ;;
+    M) MUTESYNC=0 ;;
     N) DENOISE=0 ;;
     *) usage; exit 2 ;;
   esac
@@ -254,6 +256,7 @@ trap cleanup EXIT
 
 CAPTURE_ARGS=()
 (( MUTED )) && CAPTURE_ARGS+=(--muted)
+(( MUTESYNC )) || CAPTURE_ARGS+=(--no-mute-sync)
 if (( LIVE )); then
   live_model="$(model_path "$LIVE_MODEL")"
   port=$((20000 + RANDOM % 20000))

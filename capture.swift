@@ -1,7 +1,10 @@
 // Captures system audio output + a microphone via ScreenCaptureKit (macOS 15+).
 // Writes <outdir>/system.caf, <outdir>/mic.caf and <outdir>/offsets (start offsets in ms).
 // With --live <url>, posts speech chunks to whisper-server and shows subtitles (log: <outdir>/live.txt).
+// Mic mute follows Zoom / Teams / Google Meet (needs Accessibility permission); s toggles sync.
 // Keys while recording: m = change mic, x = mute mic, o = change output, b = bookmark, q / Ctrl-C = stop.
+import AppKit
+import ApplicationServices
 import AVFoundation
 import CoreAudio
 import CoreMedia
@@ -97,6 +100,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             // Muted: keep writing (silence) so the mic track stays on the timeline.
             let muted = type == .microphone && _micMuted
             if muted {
+                mutedPeak = max(mutedPeak ?? 0, Self.peak(of: buf))
                 for b in UnsafeMutableAudioBufferListPointer(buf.mutableAudioBufferList) {
                     if let p = b.mData { memset(p, 0, Int(b.mDataByteSize)) }
                 }
@@ -171,10 +175,12 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     /// Peak levels since the previous call; nil means no audio buffers arrived.
-    func takeLevels() -> (sys: Float?, mic: Float?) {
+    private var mutedPeak: Float?   // raw mic level while muted (for "you're talking while muted")
+
+    func takeLevels() -> (sys: Float?, mic: Float?, mutedMic: Float?) {
         queue.sync {
-            defer { peaks.removeAll() }
-            return (peaks[.audio], peaks[.microphone])
+            defer { peaks.removeAll(); mutedPeak = nil }
+            return (peaks[.audio], peaks[.microphone], mutedPeak)
         }
     }
 
@@ -388,6 +394,114 @@ final class LiveTranscriber {
     }
 }
 
+// MARK: - Meeting app mute state (Accessibility)
+
+/// Reads whether you're muted in Zoom, Teams or Google Meet (in a browser) by looking for
+/// their mute/unmute buttons and menu items in the accessibility tree.
+final class MeetingMuteWatcher {
+    struct State: Equatable { let app: String; let muted: Bool }
+    enum Status: Equatable { case noPermission, noMeeting, found(State) }
+
+    private let queue = DispatchQueue(label: "mute.watcher", qos: .utility)
+    private var timer: DispatchSourceTimer?
+    var onChange: ((Status) -> Void)?
+    private var last: Status?
+
+    private static let browsers: Set<String> = [
+        "com.google.Chrome", "org.mozilla.firefox", "com.apple.Safari", "com.microsoft.edgemac",
+        "com.brave.Browser", "company.thebrowser.Browser", "com.vivaldi.Vivaldi", "com.operasoftware.Opera",
+    ]
+
+    func start() {
+        // Shows the system prompt once if the terminal doesn't have Accessibility access yet.
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(opts)
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now(), repeating: .milliseconds(1500))
+        t.setEventHandler { [weak self] in self?.poll() }
+        t.resume()
+        timer = t
+    }
+
+    private func poll() {
+        let status = Self.detect()
+        guard status != last else { return }
+        last = status
+        DispatchQueue.main.async { self.onChange?(status) }
+    }
+
+    static func detect() -> Status {
+        guard AXIsProcessTrusted() else { return .noPermission }
+        for app in NSWorkspace.shared.runningApplications {
+            guard let id = app.bundleIdentifier else { continue }
+            let el = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(el, 0.5)
+            if id == "us.zoom.xos" {
+                if let m = search(attr(el, kAXMenuBarAttribute).map { $0 as! AXUIElement }, max: 1500, zoomMenu: true)
+                    ?? searchWindows(el, titleContains: nil) {
+                    return .found(State(app: "Zoom", muted: m))
+                }
+            } else if id.hasPrefix("com.microsoft.teams") {
+                if let m = searchWindows(el, titleContains: nil) { return .found(State(app: "Teams", muted: m)) }
+            } else if browsers.contains(id) {
+                if let m = searchWindows(el, titleContains: "meet") { return .found(State(app: "Meet", muted: m)) }
+            }
+        }
+        return .noMeeting
+    }
+
+    // MARK: AX helpers
+
+    private static func attr(_ e: AXUIElement, _ name: String) -> AnyObject? {
+        var v: AnyObject?
+        return AXUIElementCopyAttributeValue(e, name as CFString, &v) == .success ? v : nil
+    }
+
+    private static func searchWindows(_ app: AXUIElement, titleContains: String?) -> Bool? {
+        let windows = (attr(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+        for w in windows {
+            if let needle = titleContains {
+                guard let title = attr(w, kAXTitleAttribute) as? String, title.lowercased().contains(needle) else { continue }
+            }
+            if let m = search(w, max: 6000, zoomMenu: false) { return m }
+        }
+        return nil
+    }
+
+    /// Breadth-first search for a mute control; returns true = muted, false = unmuted.
+    private static func search(_ root: AXUIElement?, max: Int, zoomMenu: Bool) -> Bool? {
+        guard let root else { return nil }
+        var queue = [root], i = 0
+        let roles: Set<String> = [kAXButtonRole, kAXCheckBoxRole, kAXMenuItemRole, "AXToggle", kAXRadioButtonRole]
+        while i < queue.count && i < max {
+            let e = queue[i]; i += 1
+            if let role = attr(e, kAXRoleAttribute) as? String, roles.contains(role) {
+                for a in [kAXTitleAttribute, kAXDescriptionAttribute] {
+                    if let text = attr(e, a) as? String, let m = classify(text, zoomMenu: zoomMenu) { return m }
+                }
+            }
+            if let kids = attr(e, kAXChildrenAttribute) as? [AXUIElement] { queue += kids }
+        }
+        return nil
+    }
+
+    /// The control's label says what it would do: "Unmute" means you're muted now.
+    static func classify(_ raw: String, zoomMenu: Bool) -> Bool? {
+        let t = raw.lowercased()
+        if ["all", "todos", "everyone", "notif", "chat", "video", "vídeo", "camera", "cámara", "speaker", "altavoz"]
+            .contains(where: t.contains) { return nil }
+        if zoomMenu && !t.contains("audio") { return nil }
+        // Spanish: "desactivar micrófono" contains "activar micrófono", so check it first.
+        if t.contains("turn off microphone") || t.contains("desactivar micrófono") || t.contains("desactivar el micrófono")
+            || t.hasPrefix("silenciar") { return false }
+        if t.hasPrefix("unmute") || t.contains("turn on microphone") || t.contains("activar micrófono")
+            || t.contains("activar el micrófono") || t.hasPrefix("reactivar") || t.hasPrefix("activar audio")
+            || t.hasPrefix("activar el audio") || t.hasPrefix("activar sonido") { return true }
+        if t.hasPrefix("mute") { return false }
+        return nil
+    }
+}
+
 // MARK: - Device selection (CoreAudio)
 
 struct AudioDev { let id: AudioDeviceID; let uid: String; let name: String; let builtIn: Bool }
@@ -500,6 +614,13 @@ final class UI {
     // Bookmark note being typed: (ms into recording, text so far).
     private var note: (ms: Int, text: String)?
     private var bookmarkCount = 0
+    // Meeting-app mute sync.
+    private let watcher = MeetingMuteWatcher()
+    private var syncEnabled = true
+    private var meeting: MeetingMuteWatcher.Status = .noMeeting
+    // "You're talking while muted" detector.
+    private var talkScore = 0
+    private var talkWarnUntil = Date.distantPast
 
     func run() {
         start = Date()
@@ -676,9 +797,42 @@ final class UI {
     }
 
     func toggleMute() {
-        recorder.micMuted.toggle()
-        if recorder.micMuted { flash("🔇 Mic muted — recording silence on your track (x to unmute)", warn: true) }
-        else { lastMicSound = Date(); flash("Mic unmuted") }
+        setMuted(!recorder.micMuted, reason: nil)
+    }
+
+    private func setMuted(_ muted: Bool, reason: String?) {
+        guard muted != recorder.micMuted else { return }
+        recorder.micMuted = muted
+        talkScore = 0
+        let why = reason.map { " (\($0))" } ?? ""
+        if muted { flash("🔇 Mic muted\(why) — recording silence on your track", warn: true) }
+        else { lastMicSound = Date(); flash("🎙  Mic unmuted\(why)") }
+    }
+
+    func startMuteSync() {
+        watcher.onChange = { [weak self] status in
+            guard let self else { return }
+            self.meeting = status
+            if self.syncEnabled, case .found(let st) = status {
+                self.setMuted(st.muted, reason: "\(st.app) \(st.muted ? "muted" : "unmuted")")
+            }
+        }
+        watcher.start()
+    }
+
+    private func toggleSync() {
+        syncEnabled.toggle()
+        if syncEnabled, case .found(let st) = meeting { setMuted(st.muted, reason: "synced with \(st.app)") }
+        flash(syncEnabled ? "Mute sync on" : "Mute sync off — x controls the recorder mute only")
+    }
+
+    private var syncLabel: String {
+        guard syncEnabled else { return "mute sync off (s)" }
+        switch meeting {
+        case .noPermission: return "mute sync: allow Accessibility for this terminal"
+        case .noMeeting: return "mute sync: no Zoom/Teams/Meet call found"
+        case .found(let st): return "⇄ synced with \(st.app)"
+        }
     }
 
     private func startBookmark() {
@@ -725,6 +879,7 @@ final class UI {
         case .char("q"): shutdown()
         case .char("b"): startBookmark()
         case .char("x"): toggleMute()
+        case .char("s"): toggleSync()
         default: break
         }
     }
@@ -756,8 +911,15 @@ final class UI {
 
     private func tick() {
         refreshDevices()
-        let (s, m) = recorder.takeLevels()
+        let (s, m, raw) = recorder.takeLevels()
         sys.append(s); mic.append(m)
+        // Talking while muted: sustained voice-level input on the (muted) mic.
+        if recorder.micMuted, let raw, db(raw) > -35 { talkScore += 1 } else { talkScore = max(0, talkScore - 1) }
+        if talkScore >= 8 {   // ~1 s of speech
+            if Date() > talkWarnUntil { NSSound(named: "Funk")?.play() }   // own sounds aren't recorded
+            talkWarnUntil = Date().addingTimeInterval(4)
+            talkScore = 0
+        }
         if let m, db(m) > -70 { lastMicSound = Date() }   // real mics never sit below ~-70 dB
         if let s, db(s) > -60 { lastOutSound = Date() }
         let keep = max(10, columns() - 16)
@@ -777,10 +939,15 @@ final class UI {
             dim("     ↳ " + fit("\(outName) · all system audio is recorded", cols - 8)),
             line("MIC", mic, width),
             recorder.micMuted
-                ? "     \u{1B}[41;97m MUTED \u{1B}[0m " + dim(fit(micName + " · x to unmute", cols - 14))
-                : dim("     ↳ " + fit(micName, cols - 8)),
-            " \u{1B}[31m●\u{1B}[0m REC \(clock())   " + dim("m mic · x mute · o output · b bookmark · q stop"),
+                ? "     \u{1B}[41;97m MUTED \u{1B}[0m " + dim(fit("\(micName) · \(syncLabel) · x to unmute", cols - 14))
+                : dim("     ↳ " + fit("\(micName) · \(syncLabel)", cols - 8)),
+            " \u{1B}[31m●\u{1B}[0m REC \(clock())   " + dim("m mic · x mute · s sync · o output · b bookmark · q stop"),
         ]
+        if Date() < talkWarnUntil {
+            var where_ = "press x to unmute the recording"
+            if syncEnabled, case .found(let st) = meeting, st.muted { where_ = "unmute in \(st.app) (the recorder follows)" }
+            rows.append(" \u{1B}[41;97m 🔇 You're talking but you're muted — \(where_) \u{1B}[0m")
+        }
         let yellow = { (s: String) in " \u{1B}[33m\(self.fit(s, cols - 2))\u{1B}[0m" }
         let micQuiet = Int(Date().timeIntervalSince(lastMicSound))
         let outQuiet = Int(Date().timeIntervalSince(lastOutSound))
@@ -844,8 +1011,14 @@ final class UI {
 // MARK: - Main
 
 var args = Array(CommandLine.arguments.dropFirst())
+if args.first == "--probe-mute" {   // debugging aid: print what the mute watcher sees
+    print(MeetingMuteWatcher.detect())
+    exit(0)
+}
 var liveURL: URL? = nil
 let startMuted = args.contains("--muted")
+let noMuteSync = args.contains("--no-mute-sync")
+args.removeAll { $0 == "--no-mute-sync" }
 args.removeAll { $0 == "--muted" }
 if let i = args.firstIndex(of: "--live"), i + 1 < args.count {
     liveURL = URL(string: args[i + 1])
@@ -896,7 +1069,10 @@ for sig in [SIGINT, SIGTERM] {
 Task {
     do {
         try await recorder.start()
-        await MainActor.run { ui.run() }
+        await MainActor.run {
+            ui.run()
+            if !noMuteSync { ui.startMuteSync() }
+        }
     } catch {
         fputs("Failed to start capture: \(error.localizedDescription)\n", stderr)
         fputs("Grant Screen & System Audio Recording + Microphone access to your terminal in System Settings > Privacy & Security.\n", stderr)

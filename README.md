@@ -24,6 +24,8 @@ No virtual audio drivers (BlackHole etc.), no per-call setup, no cloud.
 - **System audio + mic** via ScreenCaptureKit — works with headphones, any output device, any app
 - **Live TUI**: scrolling level meters for both sides, active devices, silence warnings
 - **Switch mic / output mid-call** (`m` / `o`), **mute** your mic (`x`), drop **bookmarks** with notes (`b`)
+- **Mute follows your call**: muting in Zoom, Teams or Google Meet mutes your track too, and a
+  chime + banner warns you if you start talking while muted
 - **Live subtitles** (`-l`) via a local `whisper-server`
 - **Transcripts** (`-t`) with `You` / `Them` labels from the separate tracks, echo removal,
   bookmarks inline, and custom vocabulary hints
@@ -52,6 +54,8 @@ The Swift capture helper compiles automatically on first run (and whenever `capt
 **Permissions:** on first run macOS asks your terminal app for
 **Screen & System Audio Recording** and **Microphone** access
 (System Settings → Privacy & Security). Grant both and restart the terminal.
+For mute sync, also allow **Accessibility** for the terminal (it's used to read the meeting app's
+mute button). Check what it sees with `.build/meeting-capture --probe-mute` during a call.
 
 ## Usage
 
@@ -80,6 +84,7 @@ Output goes to `~/Recordings/Meetings/` (override with `MEETING_RECORDINGS_DIR`)
 | `-t` | transcribe after recording |
 | `-l` | live subtitles while recording |
 | `-m` | start with the mic muted |
+| `-M` | don't sync mute with Zoom / Teams / Meet |
 | `-N` | disable mic noise reduction |
 | `-S` | with `-t`: separate remote speakers (slow, roughly real time) |
 | `-s N` | like `-S` with a known number of remote speakers |
@@ -93,6 +98,7 @@ Output goes to `~/Recordings/Meetings/` (override with `MEETING_RECORDINGS_DIR`)
 | `m` | pick microphone (↑/↓, Enter, 1–9, Esc) — remembered for next time |
 | `o` | pick output device (sets the system default) |
 | `x` | mute / unmute your mic (your track records silence, timeline stays aligned) |
+| `s` | turn mute sync with the meeting app on / off |
 | `b` | bookmark this moment, optionally type a note |
 | `q` / Ctrl-C | stop and save |
 
