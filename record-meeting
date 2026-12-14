@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
 # Record system audio (what you hear) + mic (what you say) into one .m4a.
-# Usage: record-meeting [-k] [-d] [name]
+# Usage: record-meeting [-k] [-t] [-l] [name]
 #   -k    also keep separate tracks (<name>.system.m4a / <name>.mic.m4a)
-#   -d    skip the mic/speaker prompts and use the current defaults
-# Output dir: $MEETING_RECORDINGS_DIR (default ~/Recordings/Meetings)
+#   -t    transcribe with whisper.cpp after recording (<name>.txt, You/Them labels)
+#   -l    live subtitles while recording (whisper-server); log kept as <name>.live.txt
+# While recording: [m] change mic, [o] change output, [q]/Ctrl-C stop.
+# Env: MEETING_RECORDINGS_DIR (default ~/Recordings/Meetings)
+#      WHISPER_LANG (default auto), WHISPER_MODEL (default large-v3-turbo-q5_0),
+#      WHISPER_LIVE_MODEL (default small-q5_1), WHISPER_MODELS_DIR
 set -euo pipefail
 
-KEEP=0
-CAPTURE_ARGS=()
-while getopts "kd" opt; do
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
+KEEP=0 TRANSCRIBE=0 LIVE=0
+while getopts "ktlh" opt; do
   case $opt in
     k) KEEP=1 ;;
-    d) CAPTURE_ARGS+=(--no-prompt) ;;
-    *) sed -n '2,7p' "$0"; exit 2 ;;
+    t) TRANSCRIBE=1 ;;
+    l) LIVE=1 ;;
+    *) usage; exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
@@ -28,17 +33,55 @@ if [[ ! -x "$BIN" || "$SRC" -nt "$BIN" ]]; then
   swiftc -O "$SRC" -o "$BIN"
 fi
 
+LANG_OPT="${WHISPER_LANG:-auto}"
+MODELS_DIR="${WHISPER_MODELS_DIR:-$HOME/.local/share/whisper-models}"
+FINAL_MODEL="${WHISPER_MODEL:-large-v3-turbo-q5_0}"
+LIVE_MODEL="${WHISPER_LIVE_MODEL:-small-q5_1}"
+VAD_MODEL="$MODELS_DIR/ggml-silero-v5.1.2.bin"
+
+# Download a ggml model on first use; prints its path.
+model_path() {
+  local f="$MODELS_DIR/ggml-$1.bin" url="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-$1.bin"
+  [[ "$1" == silero-* ]] && url="https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-$1.bin"
+  if [[ ! -f "$f" ]]; then
+    mkdir -p "$MODELS_DIR"
+    echo "Downloading whisper model $1..." >&2
+    curl -fL --progress-bar -o "$f.part" "$url" && mv "$f.part" "$f"
+  fi
+  echo "$f"
+}
+
+if (( TRANSCRIBE || LIVE )) && ! command -v whisper-cli >/dev/null; then
+  echo "whisper.cpp not found: brew install whisper.cpp" >&2; exit 1
+fi
+
 OUT_ROOT="${MEETING_RECORDINGS_DIR:-$HOME/Recordings/Meetings}"
 mkdir -p "$OUT_ROOT"
 BASE="$OUT_ROOT/$(date +%Y-%m-%d_%H%M)_${NAME}"
 WORK="$(mktemp -d)"
-cleanup() { rm -rf "$WORK"; }
+SERVER_PID=""
+cleanup() {
+  [[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null || true
+  rm -rf "$WORK"
+}
 trap cleanup EXIT
+
+CAPTURE_ARGS=()
+if (( LIVE )); then
+  live_model="$(model_path "$LIVE_MODEL")"
+  port=$((20000 + RANDOM % 20000))
+  # Background jobs in a non-interactive shell ignore SIGINT, so Ctrl-C won't kill it early.
+  whisper-server -m "$live_model" --host 127.0.0.1 --port "$port" -l "$LANG_OPT" -t 4 \
+    >"$WORK/server.log" 2>&1 &
+  SERVER_PID=$!
+  CAPTURE_ARGS+=(--live "http://127.0.0.1:$port/inference")
+fi
 
 # Ctrl-C should stop the helper (which finalizes files), not kill this script.
 trap ':' INT
 "$BIN" ${CAPTURE_ARGS[@]+"${CAPTURE_ARGS[@]}"} "$WORK" || true
 trap - INT
+if [[ -n "$SERVER_PID" ]]; then kill "$SERVER_PID" 2>/dev/null || true; SERVER_PID=""; fi
 
 SYS="$WORK/system.caf"; MIC="$WORK/mic.caf"
 sys_ms=0; mic_ms=0
@@ -53,9 +96,9 @@ if [[ -f "$SYS" && -f "$MIC" ]]; then
      [1:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay=${mic_ms}:all=1[m];\
      [s][m]amix=inputs=2:duration=longest:normalize=0[out]" \
     -map "[out]" "${AAC[@]}" "$BASE.m4a"
-  if [[ $KEEP == 1 ]]; then
-    "${FF[@]}" -i "$SYS" "${AAC[@]}" "$BASE.system.m4a"
-    "${FF[@]}" -i "$MIC" "${AAC[@]}" "$BASE.mic.m4a"
+  if (( KEEP )); then
+    "${FF[@]}" -i "$SYS" -af "adelay=${sys_ms}:all=1" "${AAC[@]}" "$BASE.system.m4a"
+    "${FF[@]}" -i "$MIC" -af "adelay=${mic_ms}:all=1" "${AAC[@]}" "$BASE.mic.m4a"
   fi
 elif [[ -f "$SYS" || -f "$MIC" ]]; then
   ONLY="$SYS"; [[ -f "$MIC" ]] && ONLY="$MIC"
@@ -65,5 +108,57 @@ else
   echo "Nothing was recorded." >&2
   exit 1
 fi
-
 echo "Saved: $BASE.m4a" >&2
+
+if [[ -s "$WORK/live.txt" ]]; then
+  cp "$WORK/live.txt" "$BASE.live.txt"
+  echo "Saved: $BASE.live.txt" >&2
+fi
+
+if (( TRANSCRIBE )); then
+  model="$(model_path "$FINAL_MODEL")"
+  vad=()
+  [[ -f "$VAD_MODEL" ]] || model_path silero-v5.1.2 >/dev/null || true
+  [[ -f "$VAD_MODEL" ]] && vad=(--vad -vm "$VAD_MODEL")
+  csvs=()
+  for side in system mic; do
+    src="$WORK/$side.caf"; [[ -f "$src" ]] || continue
+    off=$sys_ms; label=Them
+    [[ $side == mic ]] && { off=$mic_ms; label=You; }
+    echo "Transcribing $label ($side audio)..." >&2
+    "${FF[@]}" -i "$src" -af "adelay=${off}:all=1" -ar 16000 -ac 1 -c:a pcm_s16le "$WORK/$side.wav"
+    if whisper-cli -m "$model" -f "$WORK/$side.wav" -l "$LANG_OPT" -t 4 -ocsv -of "$WORK/$side" -np \
+         ${vad[@]+"${vad[@]}"} >/dev/null 2>"$WORK/whisper-$side.log"; then
+      csvs+=("$WORK/$side.csv" "$label")
+    else
+      echo "  whisper failed for $side:" >&2; tail -5 "$WORK/whisper-$side.log" >&2
+    fi
+  done
+  if (( ${#csvs[@]} )); then
+    python3 - "$BASE.txt" "${csvs[@]}" <<'PY'
+import csv, sys
+out, rest = sys.argv[1], sys.argv[2:]
+rows = []
+for path, label in zip(rest[::2], rest[1::2]):
+    with open(path, newline="", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            text = r["text"].strip()
+            if text and not (text.startswith("[") and text.endswith("]")):
+                rows.append((int(r["start"]), label, text))
+rows.sort()
+paras = []  # merge consecutive segments from the same speaker
+for start, label, text in rows:
+    if paras and paras[-1][1] == label:
+        paras[-1][2].append(text)
+    else:
+        paras.append([start, label, [text]])
+def ts(ms):
+    s = ms // 1000
+    return f"{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}"
+with open(out, "w", encoding="utf-8") as f:
+    for start, label, texts in paras:
+        f.write(f"[{ts(start)}] {label}: {' '.join(texts)}\n\n")
+PY
+    echo "Saved: $BASE.txt" >&2
+  fi
+fi
