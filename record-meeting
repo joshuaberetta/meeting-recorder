@@ -1,43 +1,38 @@
 #!/usr/bin/env bash
 # Record system audio (what you hear) + mic (what you say) into one .m4a.
-# Usage: record-meeting [-k] [-t] [-l] [name]
+# Usage: record-meeting [-k] [-t] [-l] [-s N] [name]
 #   -k    also keep separate tracks (<name>.system.m4a / <name>.mic.m4a)
 #   -t    transcribe with whisper.cpp after recording (<name>.txt, You/Them labels)
 #   -l    live subtitles while recording (whisper-server); log kept as <name>.live.txt
-# While recording: [m] change mic, [o] change output, [q]/Ctrl-C stop.
+#   -s N  number of remote speakers, if known (helps speaker separation)
+#        record-meeting --recover              finish interrupted recordings
+#        record-meeting --setup-diarization    install the optional speaker-separation add-on
+# While recording: [m] mic, [o] output, [b] bookmark, [q]/Ctrl-C stop.
+# Vocabulary hints for whisper: ~/.config/meeting-recorder/vocab.txt (one term per line)
 # Env: MEETING_RECORDINGS_DIR (default ~/Recordings/Meetings)
 #      WHISPER_LANG (default auto), WHISPER_MODEL (default large-v3-turbo-q5_0),
 #      WHISPER_LIVE_MODEL (default small-q5_1), WHISPER_MODELS_DIR
 set -euo pipefail
 
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
-KEEP=0 TRANSCRIBE=0 LIVE=0
-while getopts "ktlh" opt; do
-  case $opt in
-    k) KEEP=1 ;;
-    t) TRANSCRIBE=1 ;;
-    l) LIVE=1 ;;
-    *) usage; exit 2 ;;
-  esac
-done
-shift $((OPTIND - 1))
-NAME="${1:-meeting}"
-NAME="${NAME// /-}"
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
 
 DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 SRC="$DIR/capture.swift"
 BIN="$DIR/.build/meeting-capture"
-if [[ ! -x "$BIN" || "$SRC" -nt "$BIN" ]]; then
-  echo "Compiling capture helper..." >&2
-  mkdir -p "$DIR/.build"
-  swiftc -O "$SRC" -o "$BIN"
-fi
-
+OUT_ROOT="${MEETING_RECORDINGS_DIR:-$HOME/Recordings/Meetings}"
+SESSIONS="$OUT_ROOT/.incomplete"
 LANG_OPT="${WHISPER_LANG:-auto}"
 MODELS_DIR="${WHISPER_MODELS_DIR:-$HOME/.local/share/whisper-models}"
 FINAL_MODEL="${WHISPER_MODEL:-large-v3-turbo-q5_0}"
 LIVE_MODEL="${WHISPER_LIVE_MODEL:-small-q5_1}"
 VAD_MODEL="$MODELS_DIR/ggml-silero-v5.1.2.bin"
+VOCAB_FILE="$HOME/.config/meeting-recorder/vocab.txt"
+DIARIZE_HOME="$HOME/.local/share/meeting-recorder"
+DIARIZE_PY="$DIARIZE_HOME/venv/bin/python"
+SEG_MODEL="$DIARIZE_HOME/models/sherpa-onnx-pyannote-segmentation-3-0/model.onnx"
+EMB_MODEL="$DIARIZE_HOME/models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
+FF=(ffmpeg -hide_banner -loglevel error -y)
+AAC=(-c:a aac -b:a 128k)
 
 # Download a ggml model on first use; prints its path.
 model_path() {
@@ -51,114 +46,199 @@ model_path() {
   echo "$f"
 }
 
+# "Glossary: a, b, c." from vocab.txt (one term per line or comma-separated; # comments).
+vocab_prompt() {
+  [[ -f "$VOCAB_FILE" ]] || return 0
+  local terms
+  terms="$(sed 's/#.*//' "$VOCAB_FILE" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | paste -sd ',' - | sed 's/,/, /g')"
+  [[ -n "$terms" ]] && echo "Glossary: $terms."
+}
+
+setup_diarization() {
+  command -v uv >/dev/null || { echo "needs uv: brew install uv" >&2; exit 1; }
+  mkdir -p "$DIARIZE_HOME/models"
+  echo "Creating Python env in $DIARIZE_HOME/venv (sherpa-onnx, numpy)..." >&2
+  uv venv -q --python 3.12 "$DIARIZE_HOME/venv"
+  uv pip install -q --python "$DIARIZE_PY" sherpa-onnx numpy
+  local rel=https://github.com/k2-fsa/sherpa-onnx/releases/download
+  if [[ ! -f "$SEG_MODEL" ]]; then
+    echo "Downloading speaker segmentation model..." >&2
+    curl -fL --progress-bar "$rel/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2" \
+      | tar xj -C "$DIARIZE_HOME/models"
+  fi
+  if [[ ! -f "$EMB_MODEL" ]]; then
+    echo "Downloading speaker embedding model..." >&2
+    curl -fL --progress-bar -o "$EMB_MODEL.part" \
+      "$rel/speaker-recongition-models/$(basename "$EMB_MODEL")" && mv "$EMB_MODEL.part" "$EMB_MODEL"
+  fi
+  echo "Speaker separation ready. Transcripts (-t) will now label Them 1, Them 2, ..." >&2
+}
+
+# Transcribe a session's tracks into $BASE.txt. Returns non-zero on failure.
+transcribe() {
+  local S="$1" model prompt csv_args=() vad=() ok=0
+  model="$(model_path "$FINAL_MODEL")"
+  [[ -f "$VAD_MODEL" ]] || model_path silero-v5.1.2 >/dev/null || true
+  [[ -f "$VAD_MODEL" ]] && vad=(--vad -vm "$VAD_MODEL")
+  prompt="$(vocab_prompt)"
+  for side in system mic; do
+    local src="$S/$side.caf" off=$sys_ms label=Them
+    [[ -f "$src" ]] || continue
+    [[ $side == mic ]] && { off=$mic_ms; label=You; }
+    echo "Transcribing $label ($side audio)..." >&2
+    "${FF[@]}" -i "$src" -af "adelay=${off}:all=1" -ar 16000 -ac 1 -c:a pcm_s16le "$S/$side.wav" || return 1
+    if whisper-cli -m "$model" -f "$S/$side.wav" -l "$LANG_OPT" -t 4 -ocsv -of "$S/$side" -np \
+         ${vad[@]+"${vad[@]}"} ${prompt:+--prompt "$prompt"} >/dev/null 2>"$S/whisper-$side.log"; then
+      [[ $side == mic ]] && csv_args+=(--you "$S/mic.csv") || csv_args+=(--them "$S/system.csv")
+      ok=1
+    else
+      echo "  whisper failed for $side:" >&2; tail -5 "$S/whisper-$side.log" >&2
+      return 1
+    fi
+  done
+  (( ok )) || return 1
+  if [[ -x "$DIARIZE_PY" && -f "$SEG_MODEL" && -f "$EMB_MODEL" && -f "$S/system.wav" ]]; then
+    echo "Separating remote speakers..." >&2
+    if "$DIARIZE_PY" "$DIR/diarize.py" "$S/system.wav" "$SEG_MODEL" "$EMB_MODEL" "$S/speakers.csv" \
+         "${SPEAKERS:-}" 2>"$S/diarize.log"; then
+      csv_args+=(--speakers "$S/speakers.csv")
+    else
+      echo "  speaker separation failed (transcript will just say Them):" >&2; tail -3 "$S/diarize.log" >&2
+    fi
+  fi
+  python3 "$DIR/transcript.py" --out "$BASE.txt" ${csv_args[@]+"${csv_args[@]}"} --bookmarks "$S/bookmarks.tsv"
+  echo "Saved: $BASE.txt" >&2
+}
+
+# Encode (and optionally transcribe) a session dir; delete raw audio only if everything worked.
+finalize() {
+  local S="$1" BASE KEEP=0 TRANSCRIBE=0 SPEAKERS=""
+  # shellcheck disable=SC1091
+  source "$S/session.env"
+  sys_ms=0; mic_ms=0
+  [[ -f "$S/offsets" ]] && source "$S/offsets"
+  local SYS="$S/system.caf" MIC="$S/mic.caf"
+
+  if [[ -f "$SYS" && -f "$MIC" ]]; then
+    "${FF[@]}" -i "$SYS" -i "$MIC" -filter_complex \
+      "[0:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay=${sys_ms}:all=1[s];\
+       [1:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay=${mic_ms}:all=1[m];\
+       [s][m]amix=inputs=2:duration=longest:normalize=0[out]" \
+      -map "[out]" "${AAC[@]}" "$BASE.m4a" || return 1
+    if (( KEEP )); then
+      "${FF[@]}" -i "$SYS" -af "adelay=${sys_ms}:all=1" "${AAC[@]}" "$BASE.system.m4a" || return 1
+      "${FF[@]}" -i "$MIC" -af "adelay=${mic_ms}:all=1" "${AAC[@]}" "$BASE.mic.m4a" || return 1
+    fi
+  elif [[ -f "$SYS" || -f "$MIC" ]]; then
+    local ONLY="$SYS"; [[ -f "$MIC" ]] && ONLY="$MIC"
+    echo "Warning: only one track was captured ($(basename "$ONLY"))." >&2
+    "${FF[@]}" -i "$ONLY" "${AAC[@]}" "$BASE.m4a" || return 1
+  else
+    echo "Nothing was recorded." >&2
+    rm -rf "$S"
+    return 0
+  fi
+  echo "Saved: $BASE.m4a" >&2
+
+  if [[ -s "$S/live.txt" ]]; then cp "$S/live.txt" "$BASE.live.txt"; echo "Saved: $BASE.live.txt" >&2; fi
+
+  if (( TRANSCRIBE )); then
+    transcribe "$S" || return 1
+  elif [[ -s "$S/bookmarks.tsv" ]]; then
+    python3 "$DIR/transcript.py" --out "$BASE.bookmarks.txt" --bookmarks "$S/bookmarks.tsv"
+    echo "Saved: $BASE.bookmarks.txt" >&2
+  fi
+  rm -rf "$S"
+}
+
+recover() {
+  local found=0
+  for S in "$SESSIONS"/*/; do
+    [[ -f "$S/session.env" ]] || continue
+    if [[ -f "$S/pid" ]] && kill -0 "$(cat "$S/pid")" 2>/dev/null; then
+      echo "Skipping $(basename "$S") (still recording)" >&2; continue
+    fi
+    found=1
+    echo "Recovering $(basename "$S")..." >&2
+    finalize "${S%/}" || echo "  failed; raw audio kept in $S" >&2
+  done
+  (( found )) || echo "No interrupted recordings." >&2
+}
+
+case "${1:-}" in
+  --recover) recover; exit ;;
+  --setup-diarization) setup_diarization; exit ;;
+  --help) usage; exit ;;
+esac
+
+KEEP=0 TRANSCRIBE=0 LIVE=0 SPEAKERS=""
+while getopts "ktls:h" opt; do
+  case $opt in
+    k) KEEP=1 ;;
+    t) TRANSCRIBE=1 ;;
+    l) LIVE=1 ;;
+    s) SPEAKERS="$OPTARG" ;;
+    *) usage; exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+NAME="${1:-meeting}"
+NAME="${NAME// /-}"
+
+if [[ ! -x "$BIN" || "$SRC" -nt "$BIN" ]]; then
+  echo "Compiling capture helper..." >&2
+  mkdir -p "$DIR/.build"
+  swiftc -O "$SRC" -o "$BIN"
+fi
 if (( TRANSCRIBE || LIVE )) && ! command -v whisper-cli >/dev/null; then
   echo "whisper.cpp not found: brew install whisper.cpp" >&2; exit 1
 fi
 
-OUT_ROOT="${MEETING_RECORDINGS_DIR:-$HOME/Recordings/Meetings}"
-mkdir -p "$OUT_ROOT"
-BASE="$OUT_ROOT/$(date +%Y-%m-%d_%H%M)_${NAME}"
-WORK="$(mktemp -d)"
+# Point out leftovers from a crash.
+for S in "$SESSIONS"/*/; do
+  [[ -f "$S/session.env" ]] || continue
+  [[ -f "$S/pid" ]] && kill -0 "$(cat "$S/pid")" 2>/dev/null && continue
+  echo "Note: an interrupted recording exists. Run: record-meeting --recover" >&2
+  break
+done
+
+# Raw audio is written straight into a session dir next to the recordings and only removed
+# after the final files are written, so a crash never loses the meeting.
+STAMP="$(date +%Y-%m-%d_%H%M%S)"
+BASE="$OUT_ROOT/${STAMP%??}_${NAME}"
+[[ -e "$BASE.m4a" ]] && BASE="$OUT_ROOT/${STAMP}_${NAME}"   # two recordings in the same minute
+S="$SESSIONS/${STAMP}_${NAME}"
+mkdir -p "$S"
+echo $$ > "$S/pid"
+{
+  printf 'BASE=%q\n' "$BASE"
+  printf 'KEEP=%q\nTRANSCRIBE=%q\nSPEAKERS=%q\n' "$KEEP" "$TRANSCRIBE" "$SPEAKERS"
+} > "$S/session.env"
+
 SERVER_PID=""
-cleanup() {
-  [[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null || true
-  rm -rf "$WORK"
-}
+cleanup() { [[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null || true; }
 trap cleanup EXIT
 
 CAPTURE_ARGS=()
 if (( LIVE )); then
   live_model="$(model_path "$LIVE_MODEL")"
   port=$((20000 + RANDOM % 20000))
+  prompt="$(vocab_prompt)"
   # Background jobs in a non-interactive shell ignore SIGINT, so Ctrl-C won't kill it early.
   whisper-server -m "$live_model" --host 127.0.0.1 --port "$port" -l "$LANG_OPT" -t 4 \
-    >"$WORK/server.log" 2>&1 &
+    ${prompt:+--prompt "$prompt"} >"$S/server.log" 2>&1 &
   SERVER_PID=$!
   CAPTURE_ARGS+=(--live "http://127.0.0.1:$port/inference")
 fi
 
 # Ctrl-C should stop the helper (which finalizes files), not kill this script.
 trap ':' INT
-"$BIN" ${CAPTURE_ARGS[@]+"${CAPTURE_ARGS[@]}"} "$WORK" || true
+"$BIN" ${CAPTURE_ARGS[@]+"${CAPTURE_ARGS[@]}"} "$S" || true
 trap - INT
-if [[ -n "$SERVER_PID" ]]; then kill "$SERVER_PID" 2>/dev/null || true; SERVER_PID=""; fi
+cleanup; SERVER_PID=""
 
-SYS="$WORK/system.caf"; MIC="$WORK/mic.caf"
-sys_ms=0; mic_ms=0
-[[ -f "$WORK/offsets" ]] && source "$WORK/offsets"
-
-FF=(ffmpeg -hide_banner -loglevel error -y)
-AAC=(-c:a aac -b:a 128k)
-
-if [[ -f "$SYS" && -f "$MIC" ]]; then
-  "${FF[@]}" -i "$SYS" -i "$MIC" -filter_complex \
-    "[0:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay=${sys_ms}:all=1[s];\
-     [1:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay=${mic_ms}:all=1[m];\
-     [s][m]amix=inputs=2:duration=longest:normalize=0[out]" \
-    -map "[out]" "${AAC[@]}" "$BASE.m4a"
-  if (( KEEP )); then
-    "${FF[@]}" -i "$SYS" -af "adelay=${sys_ms}:all=1" "${AAC[@]}" "$BASE.system.m4a"
-    "${FF[@]}" -i "$MIC" -af "adelay=${mic_ms}:all=1" "${AAC[@]}" "$BASE.mic.m4a"
-  fi
-elif [[ -f "$SYS" || -f "$MIC" ]]; then
-  ONLY="$SYS"; [[ -f "$MIC" ]] && ONLY="$MIC"
-  echo "Warning: only one track was captured ($(basename "$ONLY"))." >&2
-  "${FF[@]}" -i "$ONLY" "${AAC[@]}" "$BASE.m4a"
-else
-  echo "Nothing was recorded." >&2
+if ! finalize "$S"; then
+  echo "Something failed after recording. Raw audio is safe in: $S" >&2
+  echo "Fix the issue and run: record-meeting --recover" >&2
   exit 1
-fi
-echo "Saved: $BASE.m4a" >&2
-
-if [[ -s "$WORK/live.txt" ]]; then
-  cp "$WORK/live.txt" "$BASE.live.txt"
-  echo "Saved: $BASE.live.txt" >&2
-fi
-
-if (( TRANSCRIBE )); then
-  model="$(model_path "$FINAL_MODEL")"
-  vad=()
-  [[ -f "$VAD_MODEL" ]] || model_path silero-v5.1.2 >/dev/null || true
-  [[ -f "$VAD_MODEL" ]] && vad=(--vad -vm "$VAD_MODEL")
-  csvs=()
-  for side in system mic; do
-    src="$WORK/$side.caf"; [[ -f "$src" ]] || continue
-    off=$sys_ms; label=Them
-    [[ $side == mic ]] && { off=$mic_ms; label=You; }
-    echo "Transcribing $label ($side audio)..." >&2
-    "${FF[@]}" -i "$src" -af "adelay=${off}:all=1" -ar 16000 -ac 1 -c:a pcm_s16le "$WORK/$side.wav"
-    if whisper-cli -m "$model" -f "$WORK/$side.wav" -l "$LANG_OPT" -t 4 -ocsv -of "$WORK/$side" -np \
-         ${vad[@]+"${vad[@]}"} >/dev/null 2>"$WORK/whisper-$side.log"; then
-      csvs+=("$WORK/$side.csv" "$label")
-    else
-      echo "  whisper failed for $side:" >&2; tail -5 "$WORK/whisper-$side.log" >&2
-    fi
-  done
-  if (( ${#csvs[@]} )); then
-    python3 - "$BASE.txt" "${csvs[@]}" <<'PY'
-import csv, sys
-out, rest = sys.argv[1], sys.argv[2:]
-rows = []
-for path, label in zip(rest[::2], rest[1::2]):
-    with open(path, newline="", encoding="utf-8") as f:
-        for r in csv.DictReader(f):
-            text = r["text"].strip()
-            if text and not (text.startswith("[") and text.endswith("]")):
-                rows.append((int(r["start"]), label, text))
-rows.sort()
-paras = []  # merge consecutive segments from the same speaker
-for start, label, text in rows:
-    if paras and paras[-1][1] == label:
-        paras[-1][2].append(text)
-    else:
-        paras.append([start, label, [text]])
-def ts(ms):
-    s = ms // 1000
-    return f"{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}"
-with open(out, "w", encoding="utf-8") as f:
-    for start, label, texts in paras:
-        f.write(f"[{ts(start)}] {label}: {' '.join(texts)}\n\n")
-PY
-    echo "Saved: $BASE.txt" >&2
-  fi
 fi
