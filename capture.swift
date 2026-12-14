@@ -1,7 +1,7 @@
 // Captures system audio output + a microphone via ScreenCaptureKit (macOS 15+).
 // Writes <outdir>/system.caf, <outdir>/mic.caf and <outdir>/offsets (start offsets in ms).
 // With --live <url>, posts speech chunks to whisper-server and shows subtitles (log: <outdir>/live.txt).
-// Stop with Ctrl-C / SIGINT / SIGTERM.
+// Keys while recording: m = change mic, o = change output, q / Ctrl-C = stop.
 import AVFoundation
 import CoreAudio
 import CoreMedia
@@ -11,12 +11,14 @@ import ScreenCaptureKit
 final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     let outDir: URL
     private var stream: SCStream?
+    private let cfg = SCStreamConfiguration()
     private var files: [SCStreamOutputType: AVAudioFile] = [:]
     private var firstPTS: [SCStreamOutputType: Double] = [:]
+    private var written: [SCStreamOutputType: Int64] = [:]       // frames written per file
+    private var converters: [SCStreamOutputType: AVAudioConverter] = [:]
     private let queue = DispatchQueue(label: "capture.audio")
     private var peaks: [SCStreamOutputType: Float] = [:]  // peak since last takeLevels()
-
-    let micUID: String?
+    private(set) var micUID: String?
 
     init(outDir: URL, micUID: String?) {
         self.outDir = outDir
@@ -29,7 +31,6 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             throw NSError(domain: "capture", code: 1, userInfo: [NSLocalizedDescriptionKey: "No display found"])
         }
         let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
-        let cfg = SCStreamConfiguration()
         cfg.capturesAudio = true
         cfg.captureMicrophone = true
         cfg.microphoneCaptureDeviceID = micUID  // nil = system default input
@@ -49,6 +50,13 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         stream = s
     }
 
+    /// Switch the captured microphone mid-recording (nil = system default).
+    func switchMic(to uid: String?) async throws {
+        cfg.microphoneCaptureDeviceID = uid
+        try await stream?.updateConfiguration(cfg)
+        micUID = uid
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type != .screen, sb.isValid else { return }
         let n = CMSampleBufferGetNumSamples(sb)
@@ -62,22 +70,73 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         guard CMSampleBufferCopyPCMDataIntoAudioBufferList(
             sb, at: 0, frameCount: Int32(n), into: buf.mutableAudioBufferList) == noErr
         else { return }
+        let pts = CMTimeGetSeconds(sb.presentationTimeStamp)
 
         do {
             if files[type] == nil {
                 let name = type == .audio ? "system.caf" : "mic.caf"
+                var settings = format.settings
+                settings[AVLinearPCMIsNonInterleaved] = false  // CAF files must be interleaved
                 files[type] = try AVAudioFile(
                     forWriting: outDir.appendingPathComponent(name),
-                    settings: format.settings,
+                    settings: settings,
                     commonFormat: format.commonFormat,
                     interleaved: format.isInterleaved)
-                firstPTS[type] = CMTimeGetSeconds(sb.presentationTimeStamp)
+                firstPTS[type] = pts
+                written[type] = 0
             }
-            try files[type]?.write(from: buf)
+            guard let file = files[type], let start = firstPTS[type] else { return }
+            let target = file.processingFormat
+            // Device switches can change the format (e.g. Bluetooth mic at 16 kHz mono).
+            guard let out = buf.format == target ? buf : convert(buf, to: target, for: type) else { return }
+
+            // Keep the file on the real timeline: pad with silence when buffers were missing
+            // (device switches, dropouts, apps that stop sending audio while silent).
+            let expected = Int64((pts - start) * target.sampleRate)
+            let gap = expected - (written[type] ?? 0)
+            if gap > Int64(target.sampleRate * 0.1) {
+                try writeSilence(frames: min(gap, Int64(target.sampleRate) * 3600), to: file)
+                written[type, default: 0] += min(gap, Int64(target.sampleRate) * 3600)
+            }
+            try file.write(from: out)
+            written[type, default: 0] += Int64(out.frameLength)
             peaks[type] = max(peaks[type] ?? 0, Self.peak(of: buf))
             live?.feed(buf, from: type)
         } catch {
-            fputs("write error (\(type == .audio ? "system" : "mic")): \(error)\n", stderr)
+            ui.flash("write error (\(type == .audio ? "system" : "mic")): \(error.localizedDescription)")
+        }
+    }
+
+    private func convert(_ buf: AVAudioPCMBuffer, to target: AVAudioFormat, for type: SCStreamOutputType) -> AVAudioPCMBuffer? {
+        if converters[type]?.inputFormat != buf.format {
+            converters[type] = AVAudioConverter(from: buf.format, to: target)
+        }
+        guard let conv = converters[type] else { return nil }
+        let cap = AVAudioFrameCount(Double(buf.frameLength) * target.sampleRate / buf.format.sampleRate) + 64
+        guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: cap) else { return nil }
+        var fed = false
+        var err: NSError?
+        conv.convert(to: out, error: &err) { _, status in
+            if fed { status.pointee = .noDataNow; return nil }
+            fed = true
+            status.pointee = .haveData
+            return buf
+        }
+        return err == nil && out.frameLength > 0 ? out : nil
+    }
+
+    private func writeSilence(frames: Int64, to file: AVAudioFile) throws {
+        let chunk: AVAudioFrameCount = 48_000
+        guard let z = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: chunk) else { return }
+        z.frameLength = chunk
+        for b in UnsafeMutableAudioBufferListPointer(z.mutableAudioBufferList) {
+            if let p = b.mData { memset(p, 0, Int(b.mDataByteSize)) }
+        }
+        var left = frames
+        while left > 0 {
+            z.frameLength = AVAudioFrameCount(min(Int64(chunk), left))
+            try file.write(from: z)
+            left -= Int64(z.frameLength)
         }
     }
 
@@ -103,10 +162,12 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        meter.stop()
-        fputs("capture stopped: \(error.localizedDescription)\n", stderr)
-        finish()
-        exit(1)
+        DispatchQueue.main.async {
+            ui.stop()
+            fputs("capture stopped: \(error.localizedDescription)\n", stderr)
+            self.finish()
+            exit(1)
+        }
     }
 
     func stop() async {
@@ -326,79 +387,70 @@ func setDefaultOutput(_ id: AudioDeviceID) -> Bool {
     return AudioObjectSetPropertyData(systemObject, &a, 0, nil, UInt32(MemoryLayout<AudioDeviceID>.size), &dev) == noErr
 }
 
-/// Numbered picker; Enter keeps the current default.
-func choose(_ title: String, _ devs: [AudioDev], current: AudioDeviceID) -> AudioDev? {
-    guard !devs.isEmpty else { return nil }
-    fputs("\n\(title)\n", stderr)
-    for (i, d) in devs.enumerated() {
-        let mark = d.id == current ? "\u{1B}[32m*\u{1B}[0m" : " "
-        fputs(" \(mark) \(i + 1)) \(d.name)\n", stderr)
-    }
-    while true {
-        fputs("Choose [Enter = *]: ", stderr)
-        guard let line = readLine()?.trimmingCharacters(in: .whitespaces) else { return nil }
-        if line.isEmpty { return devs.first { $0.id == current } }
-        if let n = Int(line), (1...devs.count).contains(n) { return devs[n - 1] }
-        fputs("  enter a number 1-\(devs.count)\n", stderr)
-    }
+// MARK: - Saved mic preference
+
+let micPrefURL = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent(".config/meeting-recorder/mic")
+
+func loadSavedMic() -> String? {
+    (try? String(contentsOf: micPrefURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-// MARK: - Main
-
-var args = Array(CommandLine.arguments.dropFirst())
-let noPrompt = args.contains("--no-prompt")
-var liveURL: URL? = nil
-if let i = args.firstIndex(of: "--live"), i + 1 < args.count {
-    liveURL = URL(string: args[i + 1])
-    args.removeSubrange(i...(i + 1))
-}
-guard let outPath = args.first(where: { !$0.hasPrefix("--") }) else {
-    fputs("usage: meeting-capture [--no-prompt] [--live <whisper-server inference url>] <output-dir>\n", stderr)
-    exit(2)
-}
-var live: LiveTranscriber? = nil
-
-var micUID: String? = nil
-let curIn = defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
-let curOut = defaultDevice(kAudioHardwarePropertyDefaultOutputDevice)
-var micName = audioDevices(kAudioObjectPropertyScopeInput).first { $0.id == curIn }?.name ?? "default"
-var outName = audioDevices(kAudioObjectPropertyScopeOutput).first { $0.id == curOut }?.name ?? "default"
-
-if !noPrompt && isatty(STDIN_FILENO) != 0 {
-    if let mic = choose("Microphone:", audioDevices(kAudioObjectPropertyScopeInput), current: curIn) {
-        micUID = mic.uid
-        micName = mic.name
-    }
-    if let out = choose("Speaker / output (system default):", audioDevices(kAudioObjectPropertyScopeOutput), current: curOut) {
-        if out.id != curOut && !setDefaultOutput(out.id) {
-            fputs("  couldn't switch output to \(out.name)\n", stderr)
-        } else {
-            outName = out.name
-        }
-    }
-    fputs("\n", stderr)
+func saveMic(_ uid: String) {
+    try? FileManager.default.createDirectory(at: micPrefURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try? uid.write(to: micPrefURL, atomically: true, encoding: .utf8)
 }
 
-let recorder = Recorder(outDir: URL(fileURLWithPath: outPath), micUID: micUID)
-if let liveURL {
-    let log = URL(fileURLWithPath: outPath).appendingPathComponent("live.txt")
-    FileManager.default.createFile(atPath: log.path, contents: nil)
-    live = LiveTranscriber(url: liveURL, logURL: log)
-}
+// MARK: - Terminal UI
 
-/// Live scrolling level "waveform" for system output and mic, drawn on stderr.
-final class Meter {
+enum PickKind { case mic, out }
+struct Picker { let kind: PickKind; let devices: [AudioDev]; var index: Int }
+enum Key { case up, down, esc, enter, char(Character) }
+
+/// Live level waveforms, active devices, device pickers and subtitles, drawn on stderr.
+final class UI {
+    let tty = isatty(STDERR_FILENO) != 0 && isatty(STDIN_FILENO) != 0
     private let blocks = Array("▁▂▃▄▅▆▇█")
     private var sys: [Float?] = []
     private var mic: [Float?] = []
     private var timer: DispatchSourceTimer?
+    private var keys: DispatchSourceRead?
     private var drawnLines = 0
-    private let start = Date()
-    private let tty = isatty(STDERR_FILENO) != 0
+    private var start = Date()
+    private var savedTermios = termios()
+    private var running = false
+    private var picker: Picker?
+    private var message = ""
+    private var messageUntil = Date.distantPast
+    private var inputs: [AudioDev] = []
+    private var outputs: [AudioDev] = []
+    private var outID: AudioDeviceID = 0
+    private var defaultInID: AudioDeviceID = 0
+    private var lastRefresh = Date.distantPast
 
     func run() {
-        guard tty else { return }
+        start = Date()
+        guard tty else {
+            fputs("Recording system audio + mic. Ctrl-C to stop.\n", stderr)
+            return
+        }
+        running = true
+        // Raw-ish keyboard: no line buffering, no echo; keep ISIG so Ctrl-C still works.
+        tcgetattr(STDIN_FILENO, &savedTermios)
+        var raw = savedTermios
+        raw.c_lflag &= ~tcflag_t(ICANON | ECHO)
+        tcsetattr(STDIN_FILENO, TCSANOW, &raw)
         fputs("\u{1B}[?25l", stderr)  // hide cursor
+
+        let k = DispatchSource.makeReadSource(fileDescriptor: STDIN_FILENO, queue: .main)
+        k.setEventHandler { [weak self] in
+            var b = [UInt8](repeating: 0, count: 64)
+            let n = read(STDIN_FILENO, &b, b.count)
+            if n > 0 { self?.handle(Array(b[0..<n])) }
+        }
+        k.resume()
+        keys = k
+
         let t = DispatchSource.makeTimerSource(queue: .main)
         t.schedule(deadline: .now(), repeating: .milliseconds(100))
         t.setEventHandler { [weak self] in self?.tick() }
@@ -407,42 +459,190 @@ final class Meter {
     }
 
     func stop() {
-        guard tty else { return }
-        timer?.cancel()
-        timer = nil
-        fputs("\u{1B}[?25h\n", stderr)  // show cursor
+        guard running else { return }
+        running = false
+        timer?.cancel(); timer = nil
+        keys?.cancel(); keys = nil
+        picker = nil
+        render()
+        tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios)
+        fputs("\u{1B}[?25h", stderr)  // show cursor
     }
+
+    /// Show a transient status message (safe from any thread).
+    func flash(_ s: String) {
+        DispatchQueue.main.async {
+            if !self.running { fputs(s + "\n", stderr); return }
+            self.message = s
+            self.messageUntil = Date().addingTimeInterval(5)
+        }
+    }
+
+    // MARK: devices
+
+    private func refreshDevices(force: Bool = false) {
+        guard force || Date().timeIntervalSince(lastRefresh) > 1 else { return }
+        lastRefresh = Date()
+        inputs = audioDevices(kAudioObjectPropertyScopeInput)
+        outputs = audioDevices(kAudioObjectPropertyScopeOutput)
+        outID = defaultDevice(kAudioHardwarePropertyDefaultOutputDevice)
+        defaultInID = defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
+    }
+
+    private func isActiveMic(_ d: AudioDev) -> Bool {
+        if let uid = recorder.micUID { return d.uid == uid }
+        return d.id == defaultInID
+    }
+
+    private var micName: String {
+        if let d = inputs.first(where: isActiveMic) {
+            return recorder.micUID == nil ? "\(d.name) (system default)" : d.name
+        }
+        return recorder.micUID == nil ? "system default" : "selected mic (disconnected?)"
+    }
+
+    private var outName: String { outputs.first { $0.id == outID }?.name ?? "unknown" }
+
+    private func openPicker(_ kind: PickKind) {
+        refreshDevices(force: true)
+        let devs = kind == .mic ? inputs : outputs
+        guard !devs.isEmpty else { flash("No devices found"); return }
+        let cur = devs.firstIndex { kind == .mic ? isActiveMic($0) : $0.id == outID } ?? 0
+        picker = Picker(kind: kind, devices: devs, index: cur)
+    }
+
+    private func apply(_ d: AudioDev, _ kind: PickKind) {
+        switch kind {
+        case .mic:
+            Task {
+                do {
+                    try await recorder.switchMic(to: d.uid)
+                    saveMic(d.uid)
+                    self.flash("Mic → \(d.name)")
+                } catch {
+                    self.flash("Couldn't switch mic: \(error.localizedDescription)")
+                }
+            }
+        case .out:
+            if setDefaultOutput(d.id) {
+                flash("Output → \(d.name)  (apps set to a fixed speaker won't follow)")
+            } else {
+                flash("Couldn't switch output to \(d.name)")
+            }
+            refreshDevices(force: true)
+        }
+    }
+
+    // MARK: keys
+
+    private func handle(_ bytes: [UInt8]) {
+        var i = 0
+        while i < bytes.count {
+            let b = bytes[i]
+            if b == 27 {
+                if i + 2 < bytes.count, bytes[i + 1] == 91 || bytes[i + 1] == 79 {  // ESC [ A / ESC O A
+                    if bytes[i + 2] == 65 { key(.up) } else if bytes[i + 2] == 66 { key(.down) }
+                    i += 3
+                } else {
+                    key(.esc); i += 1
+                }
+                continue
+            }
+            key(b == 10 || b == 13 ? .enter : .char(Character(UnicodeScalar(b))))
+            i += 1
+        }
+        render()
+    }
+
+    private func key(_ k: Key) {
+        if var p = picker {
+            let n = p.devices.count
+            switch k {
+            case .up: p.index = (p.index - 1 + n) % n; picker = p
+            case .down: p.index = (p.index + 1) % n; picker = p
+            case .enter: apply(p.devices[p.index], p.kind); picker = nil
+            case .esc, .char("q"): picker = nil
+            case .char("k"): p.index = (p.index - 1 + n) % n; picker = p
+            case .char("j"): p.index = (p.index + 1) % n; picker = p
+            case .char("m"): openPicker(.mic)
+            case .char("o"): openPicker(.out)
+            case .char(let c):
+                if let d = c.wholeNumberValue, d >= 1, d <= n { apply(p.devices[d - 1], p.kind); picker = nil }
+            }
+            return
+        }
+        switch k {
+        case .char("m"): openPicker(.mic)
+        case .char("o"): openPicker(.out)
+        case .char("q"): shutdown()
+        default: break
+        }
+    }
+
+    // MARK: drawing
 
     private func columns() -> Int {
         var w = winsize()
         return ioctl(STDERR_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_col > 0 ? Int(w.ws_col) : 80
     }
 
-    private func tick() {
-        let (s, m) = recorder.takeLevels()
-        let width = max(10, columns() - 16)
-        sys.append(s); mic.append(m)
-        if sys.count > width { sys.removeFirst(sys.count - width) }
-        if mic.count > width { mic.removeFirst(mic.count - width) }
+    private func fit(_ s: String, _ n: Int) -> String {
+        s.count <= n ? s : String(s.prefix(max(0, n - 1))) + "…"
+    }
 
+    private func tick() {
+        refreshDevices()
+        let (s, m) = recorder.takeLevels()
+        sys.append(s); mic.append(m)
+        let keep = max(10, columns() - 16)
+        if sys.count > keep { sys.removeFirst(sys.count - keep) }
+        if mic.count > keep { mic.removeFirst(mic.count - keep) }
+        render()
+    }
+
+    private func render() {
+        guard tty else { return }
+        let cols = columns()
+        let width = max(10, cols - 16)
+        let dim = { (s: String) in "\u{1B}[90m\(s)\u{1B}[0m" }
         let el = Int(Date().timeIntervalSince(start))
         let clock = String(format: "%02d:%02d:%02d", el / 3600, el / 60 % 60, el % 60)
-        var rows = [line("OUT", sys, width), line("MIC", mic, width),
-                    " \u{1B}[31m●\u{1B}[0m REC \(clock)   Ctrl-C to stop"]
-        if let live {
-            let cols = columns() - 1
-            let shown = live.lines.suffix(4)
+
+        var rows = [
+            line("OUT", sys, width),
+            dim("     🔈 " + fit("\(outName) · all system audio is recorded", cols - 9)),
+            line("MIC", mic, width),
+            dim("     🎙  " + fit(micName, cols - 10)),
+            " \u{1B}[31m●\u{1B}[0m REC \(clock)   " + dim("m mic · o output · q stop"),
+        ]
+        if Date() < messageUntil { rows.append(" \u{1B}[33m\(fit(message, cols - 2))\u{1B}[0m") }
+
+        if let p = picker {
             rows.append("")
+            let title = p.kind == .mic ? "Select microphone" : "Select output (sets the system default)"
+            rows.append(" \u{1B}[1m\(title)\u{1B}[0m " + dim(fit("↑/↓ Enter · 1-9 · Esc cancel", max(0, cols - title.count - 3))))
+            for (i, d) in p.devices.enumerated() {
+                let active = p.kind == .mic ? isActiveMic(d) : d.id == outID
+                let num = i < 9 ? "\(i + 1))" : "  "
+                let text = fit("\(num) \(d.name)", cols - 8)
+                let mark = active ? " \u{1B}[32m● active\u{1B}[0m" : ""
+                rows.append(i == p.index ? "  \u{1B}[7m \(text) \u{1B}[0m\(mark)" : "   \(text) \(mark)")
+            }
+        } else if let live {
+            rows.append("")
+            let shown = live.lines.suffix(4)
             for _ in 0..<(4 - shown.count) { rows.append("") }
             for l in shown {
                 let color = l.speaker == "You" ? "36" : "35"
-                let txt = String("\(l.speaker): \(l.text)".suffix(max(10, cols - 1)))
+                let txt = String("\(l.speaker): \(l.text)".suffix(max(10, cols - 2)))
                 rows.append(" \u{1B}[\(color)m\(txt)\u{1B}[0m")
             }
-            rows.append(" \u{1B}[90m\(live.status)\u{1B}[0m")
+            rows.append(" " + dim(fit(live.status, cols - 2)))
         }
+
         var out = drawnLines > 0 ? "\u{1B}[\(drawnLines)A" : ""
         for r in rows { out += "\r\u{1B}[2K" + r + "\n" }
+        out += "\u{1B}[J"  // clear anything left from a taller previous frame
         fputs(out, stderr)
         drawnLines = rows.count
     }
@@ -450,6 +650,7 @@ final class Meter {
     private func db(_ p: Float) -> Float { p > 0 ? 20 * log10(p) : -120 }
 
     private func line(_ label: String, _ hist: [Float?], _ width: Int) -> String {
+        let hist = hist.suffix(width)
         var bar = String(repeating: " ", count: width - hist.count)
         for v in hist {
             guard let v else { bar += "\u{1B}[90m·\u{1B}[0m"; continue }  // no data
@@ -463,19 +664,51 @@ final class Meter {
         return " \(label) \(bar) \(tail)"
     }
 }
-let meter = Meter()
+
+// MARK: - Main
+
+var args = Array(CommandLine.arguments.dropFirst())
+var liveURL: URL? = nil
+if let i = args.firstIndex(of: "--live"), i + 1 < args.count {
+    liveURL = URL(string: args[i + 1])
+    args.removeSubrange(i...(i + 1))
+}
+guard let outPath = args.first(where: { !$0.hasPrefix("--") }) else {
+    fputs("usage: meeting-capture [--live <whisper-server inference url>] <output-dir>\n", stderr)
+    exit(2)
+}
+
+// Reuse the last mic picked with [m] if it's connected; otherwise the system default.
+var initialMic: String? = nil
+if let saved = loadSavedMic(), audioDevices(kAudioObjectPropertyScopeInput).contains(where: { $0.uid == saved }) {
+    initialMic = saved
+}
+
+let recorder = Recorder(outDir: URL(fileURLWithPath: outPath), micUID: initialMic)
+var live: LiveTranscriber? = nil
+if let liveURL {
+    let log = URL(fileURLWithPath: outPath).appendingPathComponent("live.txt")
+    FileManager.default.createFile(atPath: log.path, contents: nil)
+    live = LiveTranscriber(url: liveURL, logURL: log)
+}
+let ui = UI()
+
+var stopping = false
+func shutdown() {
+    guard !stopping else { return }
+    stopping = true
+    ui.stop()
+    Task {
+        await recorder.stop()
+        exit(0)
+    }
+}
 
 var signalSources: [DispatchSourceSignal] = []
 for sig in [SIGINT, SIGTERM] {
     signal(sig, SIG_IGN)
     let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-    src.setEventHandler {
-        Task {
-            meter.stop()
-            await recorder.stop()
-            exit(0)
-        }
-    }
+    src.setEventHandler { shutdown() }
     src.resume()
     signalSources.append(src)
 }
@@ -483,8 +716,7 @@ for sig in [SIGINT, SIGTERM] {
 Task {
     do {
         try await recorder.start()
-        fputs("OUT: all system audio (playing on \(outName))\nMIC: \(micName)\n\n", stderr)
-        await MainActor.run { meter.run() }
+        await MainActor.run { ui.run() }
     } catch {
         fputs("Failed to start capture: \(error.localizedDescription)\n", stderr)
         fputs("Grant Screen & System Audio Recording + Microphone access to your terminal in System Settings > Privacy & Security.\n", stderr)
