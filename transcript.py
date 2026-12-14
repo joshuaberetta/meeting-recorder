@@ -111,12 +111,17 @@ def main():
     items += [(ms, 0, "★", note) for ms, note in marks]
     items.sort()
 
-    paras = []  # merge consecutive segments from the same speaker
+    # Merge consecutive segments from the same speaker into paragraphs, but start a new one
+    # after a pause or once a paragraph gets long, so a single presenter stays readable.
+    ends = {(x["start"], x["text"]): x["end"] for x in kept + them}
+    paras, last_end = [], 0
     for start, _, label, text in items:
-        if label != "★" and paras and paras[-1][1] == label:
+        if (label != "★" and paras and paras[-1][1] == label
+                and start - last_end < 2500 and start - paras[-1][0] < 90_000):
             paras[-1][2].append(text)
         else:
             paras.append([start, label, [text]])
+        last_end = ends.get((start, text), start)
 
     with open(a.out, "w", encoding="utf-8") as f:
         if marks:
