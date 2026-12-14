@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Record system audio (what you hear) + mic (what you say) into one .m4a.
+# Usage: record-meeting [-k] [-d] [name]
+#   -k    also keep separate tracks (<name>.system.m4a / <name>.mic.m4a)
+#   -d    skip the mic/speaker prompts and use the current defaults
+# Output dir: $MEETING_RECORDINGS_DIR (default ~/Recordings/Meetings)
+set -euo pipefail
+
+KEEP=0
+CAPTURE_ARGS=()
+while getopts "kd" opt; do
+  case $opt in
+    k) KEEP=1 ;;
+    d) CAPTURE_ARGS+=(--no-prompt) ;;
+    *) sed -n '2,7p' "$0"; exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+NAME="${1:-meeting}"
+NAME="${NAME// /-}"
+
+DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+SRC="$DIR/capture.swift"
+BIN="$DIR/.build/meeting-capture"
+if [[ ! -x "$BIN" || "$SRC" -nt "$BIN" ]]; then
+  echo "Compiling capture helper..." >&2
+  mkdir -p "$DIR/.build"
+  swiftc -O "$SRC" -o "$BIN"
+fi
+
+OUT_ROOT="${MEETING_RECORDINGS_DIR:-$HOME/Recordings/Meetings}"
+mkdir -p "$OUT_ROOT"
+BASE="$OUT_ROOT/$(date +%Y-%m-%d_%H%M)_${NAME}"
+WORK="$(mktemp -d)"
+cleanup() { rm -rf "$WORK"; }
+trap cleanup EXIT
+
+# Ctrl-C should stop the helper (which finalizes files), not kill this script.
+trap ':' INT
+"$BIN" ${CAPTURE_ARGS[@]+"${CAPTURE_ARGS[@]}"} "$WORK" || true
+trap - INT
+
+SYS="$WORK/system.caf"; MIC="$WORK/mic.caf"
+sys_ms=0; mic_ms=0
+[[ -f "$WORK/offsets" ]] && source "$WORK/offsets"
+
+FF=(ffmpeg -hide_banner -loglevel error -y)
+AAC=(-c:a aac -b:a 128k)
+
+if [[ -f "$SYS" && -f "$MIC" ]]; then
+  "${FF[@]}" -i "$SYS" -i "$MIC" -filter_complex \
+    "[0:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay=${sys_ms}:all=1[s];\
+     [1:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay=${mic_ms}:all=1[m];\
+     [s][m]amix=inputs=2:duration=longest:normalize=0[out]" \
+    -map "[out]" "${AAC[@]}" "$BASE.m4a"
+  if [[ $KEEP == 1 ]]; then
+    "${FF[@]}" -i "$SYS" "${AAC[@]}" "$BASE.system.m4a"
+    "${FF[@]}" -i "$MIC" "${AAC[@]}" "$BASE.mic.m4a"
+  fi
+elif [[ -f "$SYS" || -f "$MIC" ]]; then
+  ONLY="$SYS"; [[ -f "$MIC" ]] && ONLY="$MIC"
+  echo "Warning: only one track was captured ($(basename "$ONLY"))." >&2
+  "${FF[@]}" -i "$ONLY" "${AAC[@]}" "$BASE.m4a"
+else
+  echo "Nothing was recorded." >&2
+  exit 1
+fi
+
+echo "Saved: $BASE.m4a" >&2
