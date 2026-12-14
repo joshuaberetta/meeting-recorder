@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
 # Record system audio (what you hear) + mic (what you say) into one .m4a.
-# Usage: record-meeting [-k] [-t] [-l] [-s N] [name]
+# Usage: record-meeting [-k] [-t] [-l] [-m] [-N] [-s N] [name]
 #   -k    also keep separate tracks (<name>.system.m4a / <name>.mic.m4a)
 #   -t    transcribe with whisper.cpp after recording (<name>.txt, You/Them labels)
 #   -l    live subtitles while recording (whisper-server); log kept as <name>.live.txt
+#   -m    start with the mic muted (toggle with x)
+#   -N    no noise reduction on the mic track (on by default)
 #   -s N  number of remote speakers, if known (helps speaker separation)
 #        record-meeting --recover              finish interrupted recordings
 #        record-meeting --setup-diarization    install the optional speaker-separation add-on
-# While recording: [m] mic, [o] output, [b] bookmark, [q]/Ctrl-C stop.
+# While recording: [m] mic, [x] mute, [o] output, [b] bookmark, [q]/Ctrl-C stop.
 # Vocabulary hints for whisper: ~/.config/meeting-recorder/vocab.txt (one term per line)
 # Env: MEETING_RECORDINGS_DIR (default ~/Recordings/Meetings)
 #      WHISPER_LANG (default auto), WHISPER_MODEL (default large-v3-turbo-q5_0),
 #      WHISPER_LIVE_MODEL (default small-q5_1), WHISPER_MODELS_DIR
 set -euo pipefail
 
-usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
 
 DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 SRC="$DIR/capture.swift"
@@ -33,6 +35,25 @@ SEG_MODEL="$DIARIZE_HOME/models/sherpa-onnx-pyannote-segmentation-3-0/model.onnx
 EMB_MODEL="$DIARIZE_HOME/models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
 FF=(ffmpeg -hide_banner -loglevel error -y)
 AAC=(-c:a aac -b:a 128k)
+# Mic cleanup: cut rumble below 80 Hz, then FFT noise reduction tuned to the measured noise
+# floor. Set MEETING_DENOISE_MODEL=/path/to/model.rnnn to use RNNoise (arnndn) instead.
+
+# Prints an ffmpeg filter for denoising the given mic file, or nothing if it's silent.
+mic_denoise_filter() {
+  if [[ -n "${MEETING_DENOISE_MODEL:-}" && -f "${MEETING_DENOISE_MODEL}" ]]; then
+    echo "highpass=f=80,arnndn=m='${MEETING_DENOISE_MODEL}'"; return
+  fi
+  # Noise floor = 10th percentile of half-second RMS levels (digital silence/mute excluded).
+  local floor
+  floor="$(ffmpeg -hide_banner -i "$1" -af "asetnsamples=24000,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level" \
+    -f null - 2>&1 | grep -o 'RMS_level=-[0-9.]*' | cut -d= -f2 | awk '$1 > -100' | sort -n \
+    | awk '{a[NR]=$1} END{if (NR) {i=int(NR*0.1); if (i<1) i=1; printf "%d", a[i]}}')"
+  [[ -n "$floor" ]] || return 0
+  local nf=$(( floor + 8 ))
+  (( nf > -20 )) && nf=-20
+  (( nf < -80 )) && nf=-80
+  echo "highpass=f=80,afftdn=nr=12:nf=${nf}:tn=1"
+}
 
 # Download a ggml model on first use; prints its path.
 model_path() {
@@ -84,9 +105,10 @@ transcribe() {
   for side in system mic; do
     local src="$S/$side.caf" off=$sys_ms label=Them
     [[ -f "$src" ]] || continue
-    [[ $side == mic ]] && { off=$mic_ms; label=You; }
+    local fx=""
+    [[ $side == mic ]] && { off=$mic_ms; label=You; fx="$MIC_FX"; }
     echo "Transcribing $label ($side audio)..." >&2
-    "${FF[@]}" -i "$src" -af "adelay=${off}:all=1" -ar 16000 -ac 1 -c:a pcm_s16le "$S/$side.wav" || return 1
+    "${FF[@]}" -i "$src" -af "adelay=${off}:all=1${fx}" -ar 16000 -ac 1 -c:a pcm_s16le "$S/$side.wav" || return 1
     if whisper-cli -m "$model" -f "$S/$side.wav" -l "$LANG_OPT" -t 4 -ocsv -of "$S/$side" -np \
          ${vad[@]+"${vad[@]}"} ${prompt:+--prompt "$prompt"} >/dev/null 2>"$S/whisper-$side.log"; then
       [[ $side == mic ]] && csv_args+=(--you "$S/mic.csv") || csv_args+=(--them "$S/system.csv")
@@ -112,27 +134,32 @@ transcribe() {
 
 # Encode (and optionally transcribe) a session dir; delete raw audio only if everything worked.
 finalize() {
-  local S="$1" BASE KEEP=0 TRANSCRIBE=0 SPEAKERS=""
+  local S="$1" BASE KEEP=0 TRANSCRIBE=0 SPEAKERS="" DENOISE=1
   # shellcheck disable=SC1091
   source "$S/session.env"
   sys_ms=0; mic_ms=0
   [[ -f "$S/offsets" ]] && source "$S/offsets"
   local SYS="$S/system.caf" MIC="$S/mic.caf"
+  MIC_FX=""
+  if (( DENOISE )) && [[ -f "$MIC" ]]; then
+    local f; f="$(mic_denoise_filter "$MIC")"
+    [[ -n "$f" ]] && MIC_FX=",$f"
+  fi
 
   if [[ -f "$SYS" && -f "$MIC" ]]; then
     "${FF[@]}" -i "$SYS" -i "$MIC" -filter_complex \
       "[0:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay=${sys_ms}:all=1[s];\
-       [1:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay=${mic_ms}:all=1[m];\
+       [1:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay=${mic_ms}:all=1${MIC_FX}[m];\
        [s][m]amix=inputs=2:duration=longest:normalize=0[out]" \
       -map "[out]" "${AAC[@]}" "$BASE.m4a" || return 1
     if (( KEEP )); then
       "${FF[@]}" -i "$SYS" -af "adelay=${sys_ms}:all=1" "${AAC[@]}" "$BASE.system.m4a" || return 1
-      "${FF[@]}" -i "$MIC" -af "adelay=${mic_ms}:all=1" "${AAC[@]}" "$BASE.mic.m4a" || return 1
+      "${FF[@]}" -i "$MIC" -af "adelay=${mic_ms}:all=1${MIC_FX}" "${AAC[@]}" "$BASE.mic.m4a" || return 1
     fi
   elif [[ -f "$SYS" || -f "$MIC" ]]; then
-    local ONLY="$SYS"; [[ -f "$MIC" ]] && ONLY="$MIC"
+    local ONLY="$SYS" fx=""; [[ -f "$MIC" ]] && { ONLY="$MIC"; fx="${MIC_FX#,}"; }
     echo "Warning: only one track was captured ($(basename "$ONLY"))." >&2
-    "${FF[@]}" -i "$ONLY" "${AAC[@]}" "$BASE.m4a" || return 1
+    "${FF[@]}" -i "$ONLY" ${fx:+-af "$fx"} "${AAC[@]}" "$BASE.m4a" || return 1
   else
     echo "Nothing was recorded." >&2
     rm -rf "$S"
@@ -171,13 +198,15 @@ case "${1:-}" in
   --help) usage; exit ;;
 esac
 
-KEEP=0 TRANSCRIBE=0 LIVE=0 SPEAKERS=""
-while getopts "ktls:h" opt; do
+KEEP=0 TRANSCRIBE=0 LIVE=0 SPEAKERS="" DENOISE=1 MUTED=0
+while getopts "ktlmNs:h" opt; do
   case $opt in
     k) KEEP=1 ;;
     t) TRANSCRIBE=1 ;;
     l) LIVE=1 ;;
     s) SPEAKERS="$OPTARG" ;;
+    m) MUTED=1 ;;
+    N) DENOISE=0 ;;
     *) usage; exit 2 ;;
   esac
 done
@@ -212,7 +241,7 @@ mkdir -p "$S"
 echo $$ > "$S/pid"
 {
   printf 'BASE=%q\n' "$BASE"
-  printf 'KEEP=%q\nTRANSCRIBE=%q\nSPEAKERS=%q\n' "$KEEP" "$TRANSCRIBE" "$SPEAKERS"
+  printf 'KEEP=%q\nTRANSCRIBE=%q\nSPEAKERS=%q\nDENOISE=%q\n' "$KEEP" "$TRANSCRIBE" "$SPEAKERS" "$DENOISE"
 } > "$S/session.env"
 
 SERVER_PID=""
@@ -220,6 +249,7 @@ cleanup() { [[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null || true; }
 trap cleanup EXIT
 
 CAPTURE_ARGS=()
+(( MUTED )) && CAPTURE_ARGS+=(--muted)
 if (( LIVE )); then
   live_model="$(model_path "$LIVE_MODEL")"
   port=$((20000 + RANDOM % 20000))

@@ -1,7 +1,7 @@
 // Captures system audio output + a microphone via ScreenCaptureKit (macOS 15+).
 // Writes <outdir>/system.caf, <outdir>/mic.caf and <outdir>/offsets (start offsets in ms).
 // With --live <url>, posts speech chunks to whisper-server and shows subtitles (log: <outdir>/live.txt).
-// Keys while recording: m = change mic, o = change output, b = bookmark, q / Ctrl-C = stop.
+// Keys while recording: m = change mic, x = mute mic, o = change output, b = bookmark, q / Ctrl-C = stop.
 import AVFoundation
 import CoreAudio
 import CoreMedia
@@ -19,6 +19,11 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private let queue = DispatchQueue(label: "capture.audio")
     private var peaks: [SCStreamOutputType: Float] = [:]  // peak since last takeLevels()
     private(set) var micUID: String?
+    private var _micMuted = false          // guarded by `queue`
+    var micMuted: Bool {
+        get { queue.sync { _micMuted } }
+        set { queue.sync { _micMuted = newValue } }
+    }
 
     init(outDir: URL, micUID: String?) {
         self.outDir = outDir
@@ -89,6 +94,13 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let file = files[type], let start = firstPTS[type] else { return }
             let target = file.processingFormat
             // Device switches can change the format (e.g. Bluetooth mic at 16 kHz mono).
+            // Muted: keep writing (silence) so the mic track stays on the timeline.
+            let muted = type == .microphone && _micMuted
+            if muted {
+                for b in UnsafeMutableAudioBufferListPointer(buf.mutableAudioBufferList) {
+                    if let p = b.mData { memset(p, 0, Int(b.mDataByteSize)) }
+                }
+            }
             guard let out = buf.format == target ? buf : convert(buf, to: target, for: type) else { return }
 
             // Keep the file on the real timeline: pad with silence when buffers were missing
@@ -102,7 +114,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             try file.write(from: out)
             written[type, default: 0] += Int64(out.frameLength)
             peaks[type] = max(peaks[type] ?? 0, Self.peak(of: buf))
-            live?.feed(buf, from: type)
+            if !muted { live?.feed(buf, from: type) }
         } catch {
             ui.flash("write error (\(type == .audio ? "system" : "mic")): \(error.localizedDescription)")
         }
@@ -663,6 +675,12 @@ final class UI {
         note = n
     }
 
+    func toggleMute() {
+        recorder.micMuted.toggle()
+        if recorder.micMuted { flash("🔇 Mic muted — recording silence on your track (x to unmute)", warn: true) }
+        else { lastMicSound = Date(); flash("Mic unmuted") }
+    }
+
     private func startBookmark() {
         let secs = recorder.elapsed() ?? Date().timeIntervalSince(start)
         note = (Int(max(0, secs) * 1000), "")
@@ -706,6 +724,7 @@ final class UI {
         case .char("o"): openPicker(.out)
         case .char("q"): shutdown()
         case .char("b"): startBookmark()
+        case .char("x"): toggleMute()
         default: break
         }
     }
@@ -757,13 +776,15 @@ final class UI {
             line("OUT", sys, width),
             dim("     ↳ " + fit("\(outName) · all system audio is recorded", cols - 8)),
             line("MIC", mic, width),
-            dim("     ↳ " + fit(micName, cols - 8)),
-            " \u{1B}[31m●\u{1B}[0m REC \(clock())   " + dim("m mic · o output · b bookmark · q stop"),
+            recorder.micMuted
+                ? "     \u{1B}[41;97m MUTED \u{1B}[0m " + dim(fit(micName + " · x to unmute", cols - 14))
+                : dim("     ↳ " + fit(micName, cols - 8)),
+            " \u{1B}[31m●\u{1B}[0m REC \(clock())   " + dim("m mic · x mute · o output · b bookmark · q stop"),
         ]
         let yellow = { (s: String) in " \u{1B}[33m\(self.fit(s, cols - 2))\u{1B}[0m" }
         let micQuiet = Int(Date().timeIntervalSince(lastMicSound))
         let outQuiet = Int(Date().timeIntervalSince(lastOutSound))
-        if micQuiet >= 60 { rows.append(yellow("⚠ MIC silent for \(micQuiet)s — wrong mic, hardware mute or disconnected? (m to change)")) }
+        if micQuiet >= 60 && !recorder.micMuted { rows.append(yellow("⚠ MIC silent for \(micQuiet)s — wrong mic, hardware mute or disconnected? (m to change)")) }
         if outQuiet >= 60 { rows.append(yellow("⚠ No meeting audio for \(outQuiet)s — is the call playing on this Mac?")) }
         if Date() < messageUntil {
             rows.append(messageWarn ? yellow(message) : " \u{1B}[32m\(fit(message, cols - 2))\u{1B}[0m")
@@ -824,6 +845,8 @@ final class UI {
 
 var args = Array(CommandLine.arguments.dropFirst())
 var liveURL: URL? = nil
+let startMuted = args.contains("--muted")
+args.removeAll { $0 == "--muted" }
 if let i = args.firstIndex(of: "--live"), i + 1 < args.count {
     liveURL = URL(string: args[i + 1])
     args.removeSubrange(i...(i + 1))
@@ -848,6 +871,7 @@ if let liveURL {
 }
 let ui = UI()
 ui.preferredMic = initialMic
+recorder.micMuted = startMuted
 
 var stopping = false
 func shutdown() {
