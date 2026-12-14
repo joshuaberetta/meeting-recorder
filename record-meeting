@@ -196,86 +196,92 @@ recover() {
   (( found )) || echo "No interrupted recordings." >&2
 }
 
-case "${1:-}" in
-  --recover) recover; exit ;;
-  --setup-diarization) setup_diarization; exit ;;
-  --help) usage; exit ;;
-esac
-
-KEEP=0 TRANSCRIBE=0 LIVE=0 SPEAKERS="" DENOISE=1 MUTED=0 DIARIZE=0 MUTESYNC=1
-while getopts "ktlmMNSs:h" opt; do
-  case $opt in
-    k) KEEP=1 ;;
-    t) TRANSCRIBE=1 ;;
-    l) LIVE=1 ;;
-    s) SPEAKERS="$OPTARG"; DIARIZE=1 ;;
-    S) DIARIZE=1 ;;
-    m) MUTED=1 ;;
-    M) MUTESYNC=0 ;;
-    N) DENOISE=0 ;;
-    *) usage; exit 2 ;;
+# Everything runs inside main(), and the last line exits: bash reads scripts lazily, so
+# editing this file while a recording is running would otherwise break the running copy.
+main() {
+  case "${1:-}" in
+    --recover) recover; exit ;;
+    --setup-diarization) setup_diarization; exit ;;
+    --help) usage; exit ;;
   esac
-done
-shift $((OPTIND - 1))
-NAME="${1:-meeting}"
-NAME="${NAME// /-}"
 
-if [[ ! -x "$BIN" || "$SRC" -nt "$BIN" ]]; then
-  echo "Compiling capture helper..." >&2
-  mkdir -p "$DIR/.build"
-  swiftc -O "$SRC" -o "$BIN"
-fi
-if (( TRANSCRIBE || LIVE )) && ! command -v whisper-cli >/dev/null; then
-  echo "whisper.cpp not found: brew install whisper.cpp" >&2; exit 1
-fi
+  KEEP=0 TRANSCRIBE=0 LIVE=0 SPEAKERS="" DENOISE=1 MUTED=0 DIARIZE=0 MUTESYNC=1
+  while getopts "ktlmMNSs:h" opt; do
+    case $opt in
+      k) KEEP=1 ;;
+      t) TRANSCRIBE=1 ;;
+      l) LIVE=1 ;;
+      s) SPEAKERS="$OPTARG"; DIARIZE=1 ;;
+      S) DIARIZE=1 ;;
+      m) MUTED=1 ;;
+      M) MUTESYNC=0 ;;
+      N) DENOISE=0 ;;
+      *) usage; exit 2 ;;
+    esac
+  done
+  shift $((OPTIND - 1))
+  NAME="${1:-meeting}"
+  NAME="${NAME// /-}"
 
-# Point out leftovers from a crash.
-for S in "$SESSIONS"/*/; do
-  [[ -f "$S/session.env" ]] || continue
-  [[ -f "$S/pid" ]] && kill -0 "$(cat "$S/pid")" 2>/dev/null && continue
-  echo "Note: an interrupted recording exists. Run: record-meeting --recover" >&2
-  break
-done
+  if [[ ! -x "$BIN" || "$SRC" -nt "$BIN" ]]; then
+    echo "Compiling capture helper..." >&2
+    mkdir -p "$DIR/.build"
+    swiftc -O "$SRC" -o "$BIN"
+  fi
+  if (( TRANSCRIBE || LIVE )) && ! command -v whisper-cli >/dev/null; then
+    echo "whisper.cpp not found: brew install whisper.cpp" >&2; exit 1
+  fi
 
-# Raw audio is written straight into a session dir next to the recordings and only removed
-# after the final files are written, so a crash never loses the meeting.
-STAMP="$(date +%Y-%m-%d_%H%M%S)"
-BASE="$OUT_ROOT/${STAMP%??}_${NAME}"
-[[ -e "$BASE.m4a" ]] && BASE="$OUT_ROOT/${STAMP}_${NAME}"   # two recordings in the same minute
-S="$SESSIONS/${STAMP}_${NAME}"
-mkdir -p "$S"
-echo $$ > "$S/pid"
-{
-  printf 'BASE=%q\n' "$BASE"
-  printf 'KEEP=%q\nTRANSCRIBE=%q\nSPEAKERS=%q\nDENOISE=%q\nDIARIZE=%q\n' "$KEEP" "$TRANSCRIBE" "$SPEAKERS" "$DENOISE" "$DIARIZE"
-} > "$S/session.env"
+  # Point out leftovers from a crash.
+  for S in "$SESSIONS"/*/; do
+    [[ -f "$S/session.env" ]] || continue
+    [[ -f "$S/pid" ]] && kill -0 "$(cat "$S/pid")" 2>/dev/null && continue
+    echo "Note: an interrupted recording exists. Run: record-meeting --recover" >&2
+    break
+  done
 
-SERVER_PID=""
-cleanup() { [[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null || true; }
-trap cleanup EXIT
+  # Raw audio is written straight into a session dir next to the recordings and only removed
+  # after the final files are written, so a crash never loses the meeting.
+  STAMP="$(date +%Y-%m-%d_%H%M%S)"
+  BASE="$OUT_ROOT/${STAMP%??}_${NAME}"
+  [[ -e "$BASE.m4a" ]] && BASE="$OUT_ROOT/${STAMP}_${NAME}"   # two recordings in the same minute
+  S="$SESSIONS/${STAMP}_${NAME}"
+  mkdir -p "$S"
+  echo $$ > "$S/pid"
+  {
+    printf 'BASE=%q\n' "$BASE"
+    printf 'KEEP=%q\nTRANSCRIBE=%q\nSPEAKERS=%q\nDENOISE=%q\nDIARIZE=%q\n' "$KEEP" "$TRANSCRIBE" "$SPEAKERS" "$DENOISE" "$DIARIZE"
+  } > "$S/session.env"
 
-CAPTURE_ARGS=()
-(( MUTED )) && CAPTURE_ARGS+=(--muted)
-(( MUTESYNC )) || CAPTURE_ARGS+=(--no-mute-sync)
-if (( LIVE )); then
-  live_model="$(model_path "$LIVE_MODEL")"
-  port=$((20000 + RANDOM % 20000))
-  prompt="$(vocab_prompt)"
-  # Background jobs in a non-interactive shell ignore SIGINT, so Ctrl-C won't kill it early.
-  whisper-server -m "$live_model" --host 127.0.0.1 --port "$port" -l "$LANG_OPT" -t 4 \
-    ${prompt:+--prompt "$prompt"} >"$S/server.log" 2>&1 &
-  SERVER_PID=$!
-  CAPTURE_ARGS+=(--live "http://127.0.0.1:$port/inference")
-fi
+  SERVER_PID=""
+  cleanup() { [[ -n "$SERVER_PID" ]] && kill "$SERVER_PID" 2>/dev/null || true; }
+  trap cleanup EXIT
 
-# Ctrl-C should stop the helper (which finalizes files), not kill this script.
-trap ':' INT
-"$BIN" ${CAPTURE_ARGS[@]+"${CAPTURE_ARGS[@]}"} "$S" || true
-trap - INT
-cleanup; SERVER_PID=""
+  CAPTURE_ARGS=()
+  (( MUTED )) && CAPTURE_ARGS+=(--muted)
+  (( MUTESYNC )) || CAPTURE_ARGS+=(--no-mute-sync)
+  if (( LIVE )); then
+    live_model="$(model_path "$LIVE_MODEL")"
+    port=$((20000 + RANDOM % 20000))
+    prompt="$(vocab_prompt)"
+    # Background jobs in a non-interactive shell ignore SIGINT, so Ctrl-C won't kill it early.
+    whisper-server -m "$live_model" --host 127.0.0.1 --port "$port" -l "$LANG_OPT" -t 4 \
+      ${prompt:+--prompt "$prompt"} >"$S/server.log" 2>&1 &
+    SERVER_PID=$!
+    CAPTURE_ARGS+=(--live "http://127.0.0.1:$port/inference")
+  fi
 
-if ! finalize "$S"; then
-  echo "Something failed after recording. Raw audio is safe in: $S" >&2
-  echo "Fix the issue and run: record-meeting --recover" >&2
-  exit 1
-fi
+  # Ctrl-C should stop the helper (which finalizes files), not kill this script.
+  trap ':' INT
+  "$BIN" ${CAPTURE_ARGS[@]+"${CAPTURE_ARGS[@]}"} "$S" || true
+  trap - INT
+  cleanup; SERVER_PID=""
+
+  if ! finalize "$S"; then
+    echo "Something failed after recording. Raw audio is safe in: $S" >&2
+    echo "Fix the issue and run: record-meeting --recover" >&2
+    exit 1
+  fi
+}
+
+main "$@"; exit $?
