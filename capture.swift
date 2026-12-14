@@ -140,15 +140,19 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    /// Peak amplitude 0...1 for float or integer PCM, interleaved or not.
     private static func peak(of buf: AVAudioPCMBuffer) -> Float {
-        guard let ch = buf.floatChannelData else { return 0 }
         let frames = Int(buf.frameLength)
         let stride = buf.stride
+        let chans = buf.format.isInterleaved ? 1 : Int(buf.format.channelCount)
+        let n = buf.format.isInterleaved ? frames * stride : frames
         var p: Float = 0
-        for c in 0..<Int(buf.format.channelCount) {
-            // stride handles interleaved data (one pointer, step = channels)
-            for i in 0..<frames { p = max(p, abs(ch[c][i * stride])) }
-            if buf.format.isInterleaved { break }
+        if let ch = buf.floatChannelData {
+            for c in 0..<chans { for i in 0..<n { p = max(p, abs(ch[c][i])) } }
+        } else if let ch = buf.int16ChannelData {
+            for c in 0..<chans { for i in 0..<n { p = max(p, abs(Float(ch[c][i])) / 32768) } }
+        } else if let ch = buf.int32ChannelData {
+            for c in 0..<chans { for i in 0..<n { p = max(p, abs(Float(ch[c][i])) / 2_147_483_648) } }
         }
         return p
     }
@@ -299,13 +303,17 @@ final class LiveTranscriber {
             if let failure { self.status = "subtitles: \(failure)"; return }
             self.status = ""
             guard let text, Self.isSpeech(text) else { return }
-            self.lines.append((speaker, text))
+            let clean = text
+                .replacingOccurrences(of: ">>", with: " ")
+                .components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+                .joined(separator: " ")
+            self.lines.append((speaker, clean))
             if self.lines.count > 50 { self.lines.removeFirst() }
             let el = Int(time.timeIntervalSince(self.start))
             let stamp = String(format: "[%02d:%02d:%02d]", el / 3600, el / 60 % 60, el % 60)
             if let h = try? FileHandle(forWritingTo: self.logURL) {
                 h.seekToEndOfFile()
-                h.write("\(stamp) \(speaker): \(text)\n".data(using: .utf8)!)
+                h.write("\(stamp) \(speaker): \(clean)\n".data(using: .utf8)!)
                 try? h.close()
             }
         }
@@ -415,7 +423,6 @@ final class UI {
     private var mic: [Float?] = []
     private var timer: DispatchSourceTimer?
     private var keys: DispatchSourceRead?
-    private var drawnLines = 0
     private var start = Date()
     private var savedTermios = termios()
     private var running = false
@@ -440,7 +447,7 @@ final class UI {
         var raw = savedTermios
         raw.c_lflag &= ~tcflag_t(ICANON | ECHO)
         tcsetattr(STDIN_FILENO, TCSANOW, &raw)
-        fputs("\u{1B}[?25l", stderr)  // hide cursor
+        fputs("\u{1B}[?1049h\u{1B}[?25l", stderr)  // alternate screen, hide cursor
 
         let k = DispatchSource.makeReadSource(fileDescriptor: STDIN_FILENO, queue: .main)
         k.setEventHandler { [weak self] in
@@ -464,9 +471,14 @@ final class UI {
         timer?.cancel(); timer = nil
         keys?.cancel(); keys = nil
         picker = nil
-        render()
         tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios)
-        fputs("\u{1B}[?25h", stderr)  // show cursor
+        fputs("\u{1B}[?25h\u{1B}[?1049l", stderr)  // show cursor, leave alternate screen
+        fputs("Recorded \(clock()) · mic: \(micName) · output: \(outName)\n", stderr)
+    }
+
+    private func clock() -> String {
+        let el = Int(Date().timeIntervalSince(start))
+        return String(format: "%02d:%02d:%02d", el / 3600, el / 60 % 60, el % 60)
     }
 
     /// Show a transient status message (safe from any thread).
@@ -581,9 +593,23 @@ final class UI {
 
     // MARK: drawing
 
-    private func columns() -> Int {
+    private func termSize() -> (cols: Int, rows: Int) {
         var w = winsize()
-        return ioctl(STDERR_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_col > 0 ? Int(w.ws_col) : 80
+        guard ioctl(STDERR_FILENO, TIOCGWINSZ, &w) == 0, w.ws_col > 0 else { return (80, 24) }
+        return (Int(w.ws_col), Int(max(w.ws_row, 8)))
+    }
+    private func columns() -> Int { termSize().cols }
+
+    /// Word-wrap plain text to `width` columns.
+    private func wrap(_ s: String, _ width: Int) -> [String] {
+        var out: [String] = [], cur = ""
+        for word in s.split(separator: " ") {
+            var w = String(word)
+            while w.count > width { out.append(cur.isEmpty ? "" : cur); cur = ""; out.append(String(w.prefix(width))); w = String(w.dropFirst(width)) }
+            if cur.isEmpty { cur = w } else if cur.count + 1 + w.count <= width { cur += " " + w } else { out.append(cur); cur = w }
+        }
+        if !cur.isEmpty { out.append(cur) }
+        return out.filter { !$0.isEmpty }
     }
 
     private func fit(_ s: String, _ n: Int) -> String {
@@ -602,18 +628,16 @@ final class UI {
 
     private func render() {
         guard tty else { return }
-        let cols = columns()
+        let (cols, height) = termSize()
         let width = max(10, cols - 16)
         let dim = { (s: String) in "\u{1B}[90m\(s)\u{1B}[0m" }
-        let el = Int(Date().timeIntervalSince(start))
-        let clock = String(format: "%02d:%02d:%02d", el / 3600, el / 60 % 60, el % 60)
 
         var rows = [
             line("OUT", sys, width),
-            dim("     🔈 " + fit("\(outName) · all system audio is recorded", cols - 9)),
+            dim("     ↳ " + fit("\(outName) · all system audio is recorded", cols - 8)),
             line("MIC", mic, width),
-            dim("     🎙  " + fit(micName, cols - 10)),
-            " \u{1B}[31m●\u{1B}[0m REC \(clock)   " + dim("m mic · o output · q stop"),
+            dim("     ↳ " + fit(micName, cols - 8)),
+            " \u{1B}[31m●\u{1B}[0m REC \(clock())   " + dim("m mic · o output · q stop"),
         ]
         if Date() < messageUntil { rows.append(" \u{1B}[33m\(fit(message, cols - 2))\u{1B}[0m") }
 
@@ -629,22 +653,21 @@ final class UI {
                 rows.append(i == p.index ? "  \u{1B}[7m \(text) \u{1B}[0m\(mark)" : "   \(text) \(mark)")
             }
         } else if let live {
-            rows.append("")
-            let shown = live.lines.suffix(4)
-            for _ in 0..<(4 - shown.count) { rows.append("") }
-            for l in shown {
+            rows.append(" " + dim(fit(live.status.isEmpty ? "Live subtitles" : live.status, cols - 2)))
+            // Fill the rest of the screen with the most recent subtitles, word-wrapped.
+            let room = max(0, height - rows.count)
+            var sub: [String] = []
+            for l in live.lines.reversed() where sub.count < room {
                 let color = l.speaker == "You" ? "36" : "35"
-                let txt = String("\(l.speaker): \(l.text)".suffix(max(10, cols - 2)))
-                rows.append(" \u{1B}[\(color)m\(txt)\u{1B}[0m")
+                let wrapped = wrap("\(l.speaker): \(l.text)", max(10, cols - 2))
+                sub.insert(contentsOf: wrapped.map { " \u{1B}[\(color)m\($0)\u{1B}[0m" }, at: 0)
             }
-            rows.append(" " + dim(fit(live.status, cols - 2)))
+            rows += sub.suffix(room)
         }
 
-        var out = drawnLines > 0 ? "\u{1B}[\(drawnLines)A" : ""
-        for r in rows { out += "\r\u{1B}[2K" + r + "\n" }
-        out += "\u{1B}[J"  // clear anything left from a taller previous frame
-        fputs(out, stderr)
-        drawnLines = rows.count
+        // Redraw from the top-left every frame; never print more rows than fit.
+        let frame = rows.prefix(height).map { $0 + "\u{1B}[K" }.joined(separator: "\r\n")
+        fputs("\u{1B}[H" + frame + "\u{1B}[J", stderr)
     }
 
     private func db(_ p: Float) -> Float { p > 0 ? 20 * log10(p) : -120 }
