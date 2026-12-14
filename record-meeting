@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Record system audio (what you hear) + mic (what you say) into one .m4a.
-# Usage: record-meeting [-k] [-t] [-l] [-m] [-N] [-s N] [name]
+# Usage: record-meeting [-k] [-t] [-l] [-m] [-N] [-S | -s N] [name]
 #   -k    also keep separate tracks (<name>.system.m4a / <name>.mic.m4a)
 #   -t    transcribe with whisper.cpp after recording (<name>.txt, You/Them labels)
 #   -l    live subtitles while recording (whisper-server); log kept as <name>.live.txt
 #   -m    start with the mic muted (toggle with x)
 #   -N    no noise reduction on the mic track (on by default)
-#   -s N  number of remote speakers, if known (helps speaker separation)
+#   -S    with -t: split remote speakers into Them 1, Them 2, ... (slow: ~1 min per min of audio)
+#   -s N  same as -S but with a known number of remote speakers (more accurate)
 #        record-meeting --recover              finish interrupted recordings
 #        record-meeting --setup-diarization    install the optional speaker-separation add-on
 # While recording: [m] mic, [x] mute, [o] output, [b] bookmark, [q]/Ctrl-C stop.
@@ -92,7 +93,7 @@ setup_diarization() {
     curl -fL --progress-bar -o "$EMB_MODEL.part" \
       "$rel/speaker-recongition-models/$(basename "$EMB_MODEL")" && mv "$EMB_MODEL.part" "$EMB_MODEL"
   fi
-  echo "Speaker separation ready. Transcripts (-t) will now label Them 1, Them 2, ..." >&2
+  echo "Speaker separation ready. Use -tS (or -t -s N) to label Them 1, Them 2, ..." >&2
 }
 
 # Transcribe a session's tracks into $BASE.txt. Returns non-zero on failure.
@@ -119,7 +120,9 @@ transcribe() {
     fi
   done
   (( ok )) || return 1
-  if [[ -x "$DIARIZE_PY" && -f "$SEG_MODEL" && -f "$EMB_MODEL" && -f "$S/system.wav" ]]; then
+  if (( DIARIZE )) && [[ ! -x "$DIARIZE_PY" ]]; then
+    echo "  speaker separation not installed: record-meeting --setup-diarization" >&2
+  elif (( DIARIZE )) && [[ -f "$SEG_MODEL" && -f "$EMB_MODEL" && -f "$S/system.wav" ]]; then
     echo "Separating remote speakers..." >&2
     if "$DIARIZE_PY" "$DIR/diarize.py" "$S/system.wav" "$SEG_MODEL" "$EMB_MODEL" "$S/speakers.csv" \
          "${SPEAKERS:-}" 2>"$S/diarize.log"; then
@@ -134,7 +137,7 @@ transcribe() {
 
 # Encode (and optionally transcribe) a session dir; delete raw audio only if everything worked.
 finalize() {
-  local S="$1" BASE KEEP=0 TRANSCRIBE=0 SPEAKERS="" DENOISE=1
+  local S="$1" BASE KEEP=0 TRANSCRIBE=0 SPEAKERS="" DENOISE=1 DIARIZE=0
   # shellcheck disable=SC1091
   source "$S/session.env"
   sys_ms=0; mic_ms=0
@@ -198,13 +201,14 @@ case "${1:-}" in
   --help) usage; exit ;;
 esac
 
-KEEP=0 TRANSCRIBE=0 LIVE=0 SPEAKERS="" DENOISE=1 MUTED=0
-while getopts "ktlmNs:h" opt; do
+KEEP=0 TRANSCRIBE=0 LIVE=0 SPEAKERS="" DENOISE=1 MUTED=0 DIARIZE=0
+while getopts "ktlmNSs:h" opt; do
   case $opt in
     k) KEEP=1 ;;
     t) TRANSCRIBE=1 ;;
     l) LIVE=1 ;;
-    s) SPEAKERS="$OPTARG" ;;
+    s) SPEAKERS="$OPTARG"; DIARIZE=1 ;;
+    S) DIARIZE=1 ;;
     m) MUTED=1 ;;
     N) DENOISE=0 ;;
     *) usage; exit 2 ;;
@@ -241,7 +245,7 @@ mkdir -p "$S"
 echo $$ > "$S/pid"
 {
   printf 'BASE=%q\n' "$BASE"
-  printf 'KEEP=%q\nTRANSCRIBE=%q\nSPEAKERS=%q\nDENOISE=%q\n' "$KEEP" "$TRANSCRIBE" "$SPEAKERS" "$DENOISE"
+  printf 'KEEP=%q\nTRANSCRIBE=%q\nSPEAKERS=%q\nDENOISE=%q\nDIARIZE=%q\n' "$KEEP" "$TRANSCRIBE" "$SPEAKERS" "$DENOISE" "$DIARIZE"
 } > "$S/session.env"
 
 SERVER_PID=""

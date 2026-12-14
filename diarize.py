@@ -5,6 +5,7 @@ usage: diarize.py <16k mono s16 wav> <segmentation.onnx> <embedding.onnx> <out.c
 Writes CSV: start,end,speaker (milliseconds).
 """
 import csv
+import os
 import sys
 import wave
 
@@ -15,6 +16,7 @@ import sherpa_onnx
 def main():
     wav, seg_model, emb_model, out = sys.argv[1:5]
     num = int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else -1
+    threads = 4
 
     with wave.open(wav) as w:
         if w.getframerate() != 16000 or w.getnchannels() != 1 or w.getsampwidth() != 2:
@@ -24,8 +26,9 @@ def main():
     config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
         segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
             pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(model=seg_model),
+            num_threads=threads,
         ),
-        embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=emb_model),
+        embedding=sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=emb_model, num_threads=threads),
         clustering=sherpa_onnx.FastClusteringConfig(num_clusters=num, threshold=0.5),
         min_duration_on=0.3,
         min_duration_off=0.5,
