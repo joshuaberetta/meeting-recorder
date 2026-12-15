@@ -5,6 +5,8 @@
 - drops "You" lines that are just the meeting audio leaking into the mic (echo)
 - optionally splits "Them" into Them 1, Them 2, ... using a speaker CSV from diarize.py
 - inserts bookmarks (bookmarks.tsv: <ms>\t<note>)
+- removes filler words (um, uh, ...) unless --keep-fillers
+- fixes spelling of names/jargon from vocab.txt ("Term" or "Term: alias, alias")
 
 Stdlib only.
 """
@@ -21,13 +23,90 @@ def ts(ms):
     return f"{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}"
 
 
-def read_segments(path):
+FILLERS = re.compile(r"(?i)(?<![\w'])(?:u+m+|u+h+m*|e+r+m+|h+m+|m+h*m+|e+h+|e+m+)(?![\w']),?\s*")
+
+
+def strip_fillers(text):
+    out = FILLERS.sub("", text)
+    out = re.sub(r"\s+([,.?!])", r"\1", out)
+    out = re.sub(r"^[,.\s]+", "", out)
+    out = " ".join(out.split())
+    return out[:1].upper() + out[1:] if out else out
+
+
+def load_vocab(path):
+    """[(canonical, [variants...])]. Lines: 'Term' or 'Term: alias, alias'; # comments."""
+    vocab = []
+    if not path or not os.path.exists(path):
+        return vocab
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            term, _, aliases = line.partition(":")
+            for t in [term] if aliases else term.split(","):
+                t = t.strip()
+                if t:
+                    vocab.append((t, [a.strip() for a in aliases.split(",") if a.strip()]))
+    return vocab
+
+
+def _norm(s):
+    return re.sub(r"[^\w]", "", s.lower())
+
+
+def apply_vocab(text, vocab):
+    """Replace 1-3 word spans that look like a vocab term (or one of its aliases)."""
+    if not vocab:
+        return text
+    words = text.split(" ")
+    out, i = [], 0
+    while i < len(words):
+        done = False
+        for n in (3, 2, 1):
+            if i + n > len(words):
+                continue
+            span = words[i:i + n]
+            core = " ".join(span)
+            m = re.match(r"^(\W*)(.*?)(\W*)$", core)
+            lead, mid, trail = m.group(1), m.group(2), m.group(3)
+            if n > 1 and re.search(r"[^\w\s'-]", mid):   # don't merge across punctuation
+                continue
+            cand = _norm(mid)
+            if len(cand) < 2:
+                continue
+            for term, aliases in vocab:
+                for form in [term] + aliases:
+                    target = _norm(form)
+                    exact = cand == target
+                    fuzzy = (len(target) >= 6 and abs(len(cand) - len(target)) <= max(1, len(target) // 8)
+                             and difflib.SequenceMatcher(None, cand, target).ratio() >= 0.88)
+                    if exact or fuzzy:
+                        out.append(lead + term + trail)
+                        i += n
+                        done = True
+                        break
+                if done:
+                    break
+            if done:
+                break
+        if not done:
+            out.append(words[i])
+            i += 1
+    return " ".join(out)
+
+
+def read_segments(path, keep_fillers=False, vocab=()):
     segs = []
     if not path or not os.path.exists(path):
         return segs
     with open(path, newline="", encoding="utf-8") as f:
         for r in csv.DictReader(f):
             text = " ".join(r["text"].replace(">>", " ").split())
+            if not keep_fillers:
+                text = strip_fillers(text)
+            text = apply_vocab(text, vocab)
             # skip empty output and whisper's non-speech tags like [BLANK_AUDIO] / (music)
             if not re.sub(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*", "", text).strip(" .,!?-"):
                 continue
@@ -93,9 +172,13 @@ def main():
     ap.add_argument("--them")
     ap.add_argument("--speakers")
     ap.add_argument("--bookmarks")
+    ap.add_argument("--vocab")
+    ap.add_argument("--keep-fillers", action="store_true")
     a = ap.parse_args()
 
-    you, them = read_segments(a.you), read_segments(a.them)
+    vocab = load_vocab(a.vocab)
+    you = read_segments(a.you, a.keep_fillers, vocab)
+    them = read_segments(a.them, a.keep_fillers, vocab)
     marks = read_bookmarks(a.bookmarks)
 
     kept = [y for y in you if not is_echo(y, them)]

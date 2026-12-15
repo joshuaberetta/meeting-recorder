@@ -2,8 +2,8 @@
 # Record system audio (what you hear) + mic (what you say) into one .m4a.
 # Usage: record-meeting [-k] [-t] [-l] [-m] [-M] [-N] [-S | -s N] [name]
 #   -k    also keep separate tracks (<name>.system.m4a / <name>.mic.m4a)
-#   -t    transcribe with whisper.cpp after recording (<name>.txt, You/Them labels)
-#   -l    live subtitles while recording (whisper-server); log kept as <name>.live.txt
+#   -t    transcribe after recording (<name>.txt, You/Them labels)
+#   -l    live subtitles while recording; log kept as <name>.live.txt
 #   -m    start with the mic muted (toggle with x)
 #   -M    don't sync the recorder's mute with Zoom / Teams / Meet
 #   -N    no noise reduction on the mic track (on by default)
@@ -12,10 +12,15 @@
 #        record-meeting --recover              finish interrupted recordings
 #        record-meeting --setup-diarization    install the optional speaker-separation add-on
 # While recording: [m] mic, [x] mute, [s] mute sync on/off, [o] output, [b] bookmark, [q]/Ctrl-C stop.
-# Vocabulary hints for whisper: ~/.config/meeting-recorder/vocab.txt (one term per line)
+# Spelling fixes: ~/.config/meeting-recorder/vocab.txt ("Term" or "Term: misheard, variants")
 # Env: MEETING_RECORDINGS_DIR (default ~/Recordings/Meetings)
+#      TRANSCRIBE_ENGINE  parakeet (default; NVIDIA Parakeet v3, 25 European languages, fast)
+#                         or whisper (any language; WHISPER_USE_VOCAB=1 also sends vocab as a prompt)
+#      LIVE_ENGINE        parakeet (default) or whisper
+#      KEEP_FILLERS=1     keep um/uh in transcripts
 #      WHISPER_LANG (default auto), WHISPER_MODEL (default large-v3-turbo-q5_0),
-#      WHISPER_LIVE_MODEL (default small-q5_1), WHISPER_MODELS_DIR
+#      WHISPER_LIVE_MODEL (default small-q5_1), PARAKEET_MODEL (default parakeet-tdt-0.6b-v3-q8_0),
+#      WHISPER_MODELS_DIR
 set -euo pipefail
 
 usage() { awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"; }
@@ -29,6 +34,11 @@ LANG_OPT="${WHISPER_LANG:-auto}"
 MODELS_DIR="${WHISPER_MODELS_DIR:-$HOME/.local/share/whisper-models}"
 FINAL_MODEL="${WHISPER_MODEL:-large-v3-turbo-q5_0}"
 LIVE_MODEL="${WHISPER_LIVE_MODEL:-small-q5_1}"
+ENGINE="${TRANSCRIBE_ENGINE:-parakeet}"
+LIVE_ENGINE="${LIVE_ENGINE:-parakeet}"
+PARAKEET_MODEL="${PARAKEET_MODEL:-parakeet-tdt-0.6b-v3-q8_0}"
+WORKER_SRC="$DIR/parakeet-worker.c"
+WORKER="$DIR/.build/parakeet-worker"
 VAD_MODEL="$MODELS_DIR/ggml-silero-v5.1.2.bin"
 VOCAB_FILE="$HOME/.config/meeting-recorder/vocab.txt"
 DIARIZE_HOME="$HOME/.local/share/meeting-recorder"
@@ -61,10 +71,11 @@ mic_denoise_filter() {
 model_path() {
   local f="$MODELS_DIR/ggml-$1.bin" url="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-$1.bin"
   [[ "$1" == silero-* ]] && url="https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-$1.bin"
+  [[ "$1" == parakeet-* ]] && url="https://huggingface.co/ggml-org/parakeet-GGUF/resolve/main/ggml-$1.bin"
   if [[ ! -f "$f" ]]; then
     mkdir -p "$MODELS_DIR"
     echo "Downloading whisper model $1..." >&2
-    curl -fL --progress-bar -o "$f.part" "$url" && mv "$f.part" "$f"
+    curl -fL --progress-bar --retry 3 -C - -o "$f.part" "$url" && mv "$f.part" "$f"
   fi
   echo "$f"
 }
@@ -73,7 +84,7 @@ model_path() {
 vocab_prompt() {
   [[ -f "$VOCAB_FILE" ]] || return 0
   local terms
-  terms="$(sed 's/#.*//' "$VOCAB_FILE" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | paste -sd ',' - | sed 's/,/, /g')"
+  terms="$(sed 's/#.*//; s/:.*//' "$VOCAB_FILE" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | paste -sd ',' - | sed 's/,/, /g')"
   [[ -n "$terms" ]] && echo "Glossary: $terms."
 }
 
@@ -97,13 +108,41 @@ setup_diarization() {
   echo "Speaker separation ready. Use -tS (or -t -s N) to label Them 1, Them 2, ..." >&2
 }
 
+# Compile the Parakeet front-end against whisper.cpp's libparakeet (on first use / after edits).
+build_worker() {
+  [[ -x "$WORKER" && "$WORKER" -nt "$WORKER_SRC" ]] && return 0
+  local W G
+  W="$(brew --prefix whisper.cpp 2>/dev/null)"; G="$(brew --prefix ggml 2>/dev/null)"
+  [[ -f "$W/include/parakeet.h" ]] || { echo "whisper.cpp with Parakeet support not found (brew install whisper.cpp)" >&2; return 1; }
+  echo "Compiling Parakeet worker..." >&2
+  mkdir -p "$DIR/.build"
+  clang -O2 -I"$W/include" -I"$G/include" "$WORKER_SRC" -L"$W/lib" -L"$G/lib" \
+    -lparakeet -lggml -lggml-base -Wl,-rpath,"$W/lib" -Wl,-rpath,"$G/lib" -o "$WORKER"
+}
+
+# Speech-to-CSV for one 16 kHz wav with the selected engine: <wav> <out-prefix>
+asr() {
+  local wav="$1" out="$2"
+  [[ -f "$VAD_MODEL" ]] || model_path silero-v5.1.2 >/dev/null
+  if [[ "$ENGINE" == whisper ]]; then
+    local model prompt=""
+    model="$(model_path "$FINAL_MODEL")"
+    [[ "${WHISPER_USE_VOCAB:-0}" == 1 ]] && prompt="$(vocab_prompt)"
+    whisper-cli -m "$model" -f "$wav" -l "$LANG_OPT" -t 4 -ocsv -of "$out" -np \
+      --vad -vm "$VAD_MODEL" -vt 0.35 ${prompt:+--prompt "$prompt"} >/dev/null 2>"$out.log"
+  else
+    local model
+    model="$(model_path "$PARAKEET_MODEL")"
+    build_worker || return 1
+    # Low VAD threshold + the worker keeping short gaps, so quiet speech isn't skipped.
+    whisper-vad-speech-segments -vm "$VAD_MODEL" -vt 0.35 -vmsd 30 -f "$wav" >"$out.vad" 2>"$out.log" &&
+      "$WORKER" batch "$model" "$wav" "$out.vad" "$out.csv" 2>>"$out.log"
+  fi
+}
+
 # Transcribe a session's tracks into $BASE.txt. Returns non-zero on failure.
 transcribe() {
-  local S="$1" model prompt csv_args=() vad=() ok=0
-  model="$(model_path "$FINAL_MODEL")"
-  [[ -f "$VAD_MODEL" ]] || model_path silero-v5.1.2 >/dev/null || true
-  [[ -f "$VAD_MODEL" ]] && vad=(--vad -vm "$VAD_MODEL")
-  prompt="$(vocab_prompt)"
+  local S="$1" csv_args=() ok=0
   for side in system mic; do
     local src="$S/$side.caf" off=$sys_ms label=Them
     [[ -f "$src" ]] || continue
@@ -111,12 +150,11 @@ transcribe() {
     [[ $side == mic ]] && { off=$mic_ms; label=You; fx="$MIC_FX"; }
     echo "Transcribing $label ($side audio)..." >&2
     "${FF[@]}" -i "$src" -af "adelay=${off}:all=1${fx}" -ar 16000 -ac 1 -c:a pcm_s16le "$S/$side.wav" || return 1
-    if whisper-cli -m "$model" -f "$S/$side.wav" -l "$LANG_OPT" -t 4 -ocsv -of "$S/$side" -np \
-         ${vad[@]+"${vad[@]}"} ${prompt:+--prompt "$prompt"} >/dev/null 2>"$S/whisper-$side.log"; then
+    if asr "$S/$side.wav" "$S/$side"; then
       [[ $side == mic ]] && csv_args+=(--you "$S/mic.csv") || csv_args+=(--them "$S/system.csv")
       ok=1
     else
-      echo "  whisper failed for $side:" >&2; tail -5 "$S/whisper-$side.log" >&2
+      echo "  $ENGINE failed for $side:" >&2; tail -5 "$S/$side.log" >&2
       return 1
     fi
   done
@@ -132,7 +170,10 @@ transcribe() {
       echo "  speaker separation failed (transcript will just say Them):" >&2; tail -3 "$S/diarize.log" >&2
     fi
   fi
-  python3 "$DIR/transcript.py" --out "$BASE.txt" ${csv_args[@]+"${csv_args[@]}"} --bookmarks "$S/bookmarks.tsv"
+  local extra=()
+  [[ "${KEEP_FILLERS:-0}" == 1 ]] && extra+=(--keep-fillers)
+  python3 "$DIR/transcript.py" --out "$BASE.txt" ${csv_args[@]+"${csv_args[@]}"} --bookmarks "$S/bookmarks.tsv" \
+    --vocab "$VOCAB_FILE" ${extra[@]+"${extra[@]}"}
   echo "Saved: $BASE.txt" >&2
 }
 
@@ -260,10 +301,14 @@ main() {
   CAPTURE_ARGS=()
   (( MUTED )) && CAPTURE_ARGS+=(--muted)
   (( MUTESYNC )) || CAPTURE_ARGS+=(--no-mute-sync)
-  if (( LIVE )); then
+  if (( LIVE )) && [[ "$LIVE_ENGINE" == parakeet ]] && build_worker; then
+    # The capture helper runs the worker itself and streams speech chunks to it.
+    CAPTURE_ARGS+=(--live-worker "$WORKER" "$(model_path "$PARAKEET_MODEL")")
+  elif (( LIVE )); then
     live_model="$(model_path "$LIVE_MODEL")"
     port=$((20000 + RANDOM % 20000))
-    prompt="$(vocab_prompt)"
+    prompt=""
+    [[ "${WHISPER_USE_VOCAB:-0}" == 1 ]] && prompt="$(vocab_prompt)"
     # Background jobs in a non-interactive shell ignore SIGINT, so Ctrl-C won't kill it early.
     whisper-server -m "$live_model" --host 127.0.0.1 --port "$port" -l "$LANG_OPT" -t 4 \
       ${prompt:+--prompt "$prompt"} >"$S/server.log" 2>&1 &

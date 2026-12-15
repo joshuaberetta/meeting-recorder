@@ -298,8 +298,16 @@ final class Chunker {
 }
 
 final class LiveTranscriber {
-    let url: URL
+    enum Backend {
+        case http(URL)                                   // whisper-server /inference
+        case worker(executable: String, model: String)   // parakeet-worker serve (stdin/stdout)
+    }
+    let backend: Backend
     let logURL: URL
+    private var proc: Process?
+    private var toWorker: FileHandle?
+    private var fromWorker: FileHandle?
+    private var readBuf = Data()
     let start = Date()
     private let http = DispatchQueue(label: "live.http")
     private var pending = 0                     // touched on main only
@@ -308,11 +316,15 @@ final class LiveTranscriber {
     private(set) var lines: [(speaker: String, text: String)] = []
     private(set) var status = "subtitles: waiting for speech…"
 
-    init(url: URL, logURL: URL) {
-        self.url = url
+    init(backend: Backend, logURL: URL) {
+        self.backend = backend
         self.logURL = logURL
         chunkers[.audio] = Chunker(speaker: "Them", owner: self)
         chunkers[.microphone] = Chunker(speaker: "You", owner: self)
+        if case .worker(let exe, let model) = backend {
+            status = "subtitles: loading Parakeet…"
+            http.async { self.startWorker(exe, model) }
+        }
     }
 
     /// Called on the capture queue.
@@ -322,12 +334,66 @@ final class LiveTranscriber {
         DispatchQueue.main.async {
             if self.pending >= 4 { self.status = "subtitles: lagging, skipped a chunk"; return }
             self.pending += 1
-            let wav = Self.wav(samples)
-            self.http.async { self.post(wav, speaker: speaker, at: time) }
+            self.http.async {
+                let (text, failure): (String?, String?)
+                switch self.backend {
+                case .http(let url): (text, failure) = self.postHTTP(Self.wav(samples), to: url)
+                case .worker: (text, failure) = self.askWorker(samples)
+                }
+                self.deliver(text, failure, speaker: speaker, at: time)
+            }
         }
     }
 
-    private func post(_ wav: Data, speaker: String, at time: Date) {
+    // MARK: parakeet-worker (runs on `http` queue)
+
+    private func startWorker(_ exe: String, _ model: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = ["serve", model]
+        let inPipe = Pipe(), outPipe = Pipe()
+        p.standardInput = inPipe
+        p.standardOutput = outPipe
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch {
+            setStatus("subtitles: couldn't start Parakeet (\(error.localizedDescription))"); return
+        }
+        proc = p
+        toWorker = inPipe.fileHandleForWriting
+        fromWorker = outPipe.fileHandleForReading
+        if readLine() == "ready" { setStatus("subtitles: waiting for speech…") }
+        else { setStatus("subtitles: Parakeet failed to load"); proc = nil }
+    }
+
+    private func readLine() -> String? {
+        guard let h = fromWorker else { return nil }
+        while true {
+            if let nl = readBuf.firstIndex(of: 10) {
+                let line = String(decoding: readBuf[readBuf.startIndex..<nl], as: UTF8.self)
+                readBuf.removeSubrange(readBuf.startIndex...nl)
+                return line
+            }
+            let chunk = h.availableData
+            if chunk.isEmpty { return nil }   // EOF: worker died
+            readBuf.append(chunk)
+        }
+    }
+
+    private func askWorker(_ samples: [Float]) -> (String?, String?) {
+        guard proc?.isRunning == true, let h = toWorker else { return (nil, "Parakeet isn't running") }
+        var n = UInt32(samples.count).littleEndian
+        var data = Data(bytes: &n, count: 4)
+        samples.withUnsafeBufferPointer { data.append(UnsafeBufferPointer(start: $0.baseAddress.map { UnsafeRawPointer($0).assumingMemoryBound(to: UInt8.self) }, count: $0.count * 4)) }
+        do { try h.write(contentsOf: data) } catch { return (nil, "Parakeet stopped") }
+        guard let line = readLine() else { return (nil, "Parakeet stopped") }
+        return (line.trimmingCharacters(in: .whitespacesAndNewlines), nil)
+    }
+
+    private func setStatus(_ s: String) { DispatchQueue.main.async { self.status = s } }
+
+    // MARK: whisper-server
+
+    private func postHTTP(_ wav: Data, to url: URL) -> (String?, String?) {
         let boundary = "b\(UUID().uuidString)"
         var body = Data()
         func field(_ name: String, _ value: String) {
@@ -353,7 +419,10 @@ final class LiveTranscriber {
             text = t.trimmingCharacters(in: .whitespacesAndNewlines)
         }.resume()
         sem.wait()
+        return (text, failure)
+    }
 
+    private func deliver(_ text: String?, _ failure: String?, speaker: String, at time: Date) {
         DispatchQueue.main.async {
             self.pending -= 1
             if let failure { self.status = "subtitles: \(failure)"; return }
@@ -361,8 +430,11 @@ final class LiveTranscriber {
             guard let text, Self.isSpeech(text) else { return }
             let clean = text
                 .replacingOccurrences(of: ">>", with: " ")
+                .replacingOccurrences(of: #"(?i)(?<![\w'])(?:u+m+|u+h+m*|e+r+m+|h+m+|e+h+)(?![\w']),?"#, with: "",
+                                      options: .regularExpression)
                 .components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
                 .joined(separator: " ")
+            guard Self.isSpeech(clean) else { return }
             self.lines.append((speaker, clean))
             if self.lines.count > 50 { self.lines.removeFirst() }
             let el = Int(time.timeIntervalSince(self.start))
@@ -1020,12 +1092,17 @@ let startMuted = args.contains("--muted")
 let noMuteSync = args.contains("--no-mute-sync")
 args.removeAll { $0 == "--no-mute-sync" }
 args.removeAll { $0 == "--muted" }
+var liveWorker: (String, String)? = nil
 if let i = args.firstIndex(of: "--live"), i + 1 < args.count {
     liveURL = URL(string: args[i + 1])
     args.removeSubrange(i...(i + 1))
 }
+if let i = args.firstIndex(of: "--live-worker"), i + 2 < args.count {
+    liveWorker = (args[i + 1], args[i + 2])
+    args.removeSubrange(i...(i + 2))
+}
 guard let outPath = args.first(where: { !$0.hasPrefix("--") }) else {
-    fputs("usage: meeting-capture [--live <whisper-server inference url>] <output-dir>\n", stderr)
+    fputs("usage: meeting-capture [--live <whisper-server url> | --live-worker <parakeet-worker> <model>] <output-dir>\n", stderr)
     exit(2)
 }
 
@@ -1037,10 +1114,12 @@ if let saved = loadSavedMic(), audioDevices(kAudioObjectPropertyScopeInput).cont
 
 let recorder = Recorder(outDir: URL(fileURLWithPath: outPath), micUID: initialMic)
 var live: LiveTranscriber? = nil
-if let liveURL {
+let liveBackend: LiveTranscriber.Backend? =
+    liveWorker.map { .worker(executable: $0.0, model: $0.1) } ?? liveURL.map { .http($0) }
+if let liveBackend {
     let log = URL(fileURLWithPath: outPath).appendingPathComponent("live.txt")
     FileManager.default.createFile(atPath: log.path, contents: nil)
-    live = LiveTranscriber(url: liveURL, logURL: log)
+    live = LiveTranscriber(backend: liveBackend, logURL: log)
 }
 let ui = UI()
 ui.preferredMic = initialMic

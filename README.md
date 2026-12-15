@@ -3,7 +3,8 @@
 Record any meeting on macOS — Zoom, Teams, Meet, a browser call, anything — with one command.
 Captures **what you hear** (system audio) and **what you say** (mic) as separate tracks, mixes
 them into a single `.m4a`, and optionally transcribes it locally with
-[whisper.cpp](https://github.com/ggml-org/whisper.cpp), labelling who said what.
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp) — NVIDIA Parakeet v3 by default, Whisper
+optionally — labelling who said what.
 
 No virtual audio drivers (BlackHole etc.), no per-call setup, no cloud.
 
@@ -26,9 +27,9 @@ No virtual audio drivers (BlackHole etc.), no per-call setup, no cloud.
 - **Switch mic / output mid-call** (`m` / `o`), **mute** your mic (`x`), drop **bookmarks** with notes (`b`)
 - **Mute follows your call**: muting in Zoom, Teams or Google Meet mutes your track too, and a
   chime + banner warns you if you start talking while muted
-- **Live subtitles** (`-l`) via a local `whisper-server`
+- **Live subtitles** (`-l`) with Parakeet running locally (~0.2 s per chunk)
 - **Transcripts** (`-t`) with `You` / `Them` labels from the separate tracks, echo removal,
-  bookmarks inline, and custom vocabulary hints
+  bookmarks inline, filler words (um, uh) removed, and custom spelling fixes
 - **Optional speaker separation** (`-S`) of remote participants into `Them 1`, `Them 2`, …
 - **Noise reduction** on your mic track (on by default)
 - **Crash-safe**: raw audio is kept until the final files are written; `--recover` finishes interrupted sessions
@@ -119,23 +120,40 @@ Bookmarks:
 
 | | |
 |---|---|
-| `~/.config/meeting-recorder/vocab.txt` | names / jargon whisper should spell correctly, one per line (`#` comments) |
-| `WHISPER_LANG` | `auto` (default), `en`, `es`, … |
+| `~/.config/meeting-recorder/vocab.txt` | names / jargon to spell correctly: `Term` per line (close misspellings are fixed), or `Term: misheard, variants` |
+| `TRANSCRIBE_ENGINE` | `parakeet` (default) or `whisper` |
+| `LIVE_ENGINE` | `parakeet` (default) or `whisper` |
+| `PARAKEET_MODEL` | default `parakeet-tdt-0.6b-v3-q8_0` |
+| `KEEP_FILLERS=1` | keep um / uh in transcripts |
+| `WHISPER_USE_VOCAB=1` | with the whisper engine, also pass vocab.txt as a prompt (can cause hallucinations) |
+| `WHISPER_LANG` | `auto` (default), `en`, `es`, … (whisper engine) |
 | `WHISPER_MODEL` | final transcription model, default `large-v3-turbo-q5_0` |
 | `WHISPER_LIVE_MODEL` | live subtitle model, default `small-q5_1` |
-| `WHISPER_MODELS_DIR` | default `~/.local/share/whisper-models` (models download on first use) |
+| `WHISPER_MODELS_DIR` | where all models live, default `~/.local/share/whisper-models` (downloaded on first use) |
 | `MEETING_DENOISE_MODEL` | path to an RNNoise `.rnnn` model to use instead of the FFT denoiser |
+
+## Engines
+
+**Parakeet TDT 0.6B v3** (default) — English + 24 other European languages (incl. Spanish,
+French, German, Portuguese, Italian). On a 19-min meeting on an M2 it took ~39 s vs ~94 s for
+Whisper large-v3-turbo, didn't hallucinate, and didn't drop quiet stretches. Live subtitles take
+~0.2 s per chunk.
+
+**Whisper large-v3-turbo** (`TRANSCRIBE_ENGINE=whisper`) — any language. Slower, and prone to
+inventing text (e.g. fake speaker names), especially when given a prompt.
 
 ## How it works
 
 - `capture.swift` — ScreenCaptureKit stream with system audio + microphone. Writes each side to
   its own CAF file, padding gaps with silence so both stay on the same timeline. Draws the TUI,
-  handles device switching, and (with `-l`) cuts speech chunks at pauses and posts them to
-  `whisper-server`.
-- `record-meeting` — wrapper: session management, ffmpeg mixing / denoising, whisper.cpp
-  transcription, recovery.
-- `transcript.py` — merges the two whisper outputs, removes mic lines that are just the meeting
-  audio leaking in, inserts bookmarks, applies speaker labels.
+  handles device switching, mute sync, and (with `-l`) cuts speech chunks at pauses and streams
+  them to the Parakeet worker (or `whisper-server`).
+- `parakeet-worker.c` — small front-end for whisper.cpp's `libparakeet`: `batch` transcribes the
+  speech regions found by Silero VAD into sentence-level timestamps; `serve` keeps the model loaded
+  for live subtitles. Compiled automatically on first use.
+- `record-meeting` — wrapper: session management, ffmpeg mixing / denoising, transcription, recovery.
+- `transcript.py` — merges both tracks' transcripts, removes mic lines that are just the meeting
+  audio leaking in, strips fillers, fixes vocabulary, inserts bookmarks, applies speaker labels.
 - `diarize.py` — optional speaker diarization with [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)
   (pyannote segmentation + speaker embeddings), run in its own venv.
 
