@@ -73,12 +73,19 @@ class Claude:
         import anthropic  # imported here so the local engine needs no packages
         self.anthropic = anthropic
         self.bedrock = bedrock
+        self.fallback_state = None
         model = MODELS.get(model, model)
         if bedrock:
             if not model.startswith(("us.", "eu.", "apac.", "global.", "anthropic.", "arn:")):
                 model = BEDROCK_PREFIX + model
             region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1"
-            self.client = anthropic.AnthropicBedrock(aws_region=region, max_retries=1, timeout=60)
+            middleware = []
+            if model.endswith("claude-sonnet-5-5"):
+                # Bedrock has no server-side fallbacks: retry a declined Sonnet 5.5 request on Sonnet 5.
+                middleware = [anthropic.BetaRefusalFallbackMiddleware([{"model": model[:-len("-5")]}])]
+                self.fallback_state = anthropic.BetaFallbackState()
+            self.client = anthropic.AnthropicBedrock(aws_region=region, max_retries=1, timeout=60,
+                                                     middleware=middleware)
             self.where = "Bedrock"
         else:
             self.client = anthropic.Anthropic(max_retries=1, timeout=60)
@@ -93,9 +100,31 @@ class Claude:
                                                     fallbacks="default", **kw)
         return self.client.messages.create(**kw)
 
-    def ask(self, system, prompt):
+    def error_text(self, e):
+        """A one-line, actionable description of an API or credentials error."""
         a = self.anthropic
         login = "run: aws sso login" if self.bedrock else "check ANTHROPIC_API_KEY"
+        if isinstance(e, a.AuthenticationError):
+            return f"credentials rejected — {login}"
+        if isinstance(e, a.PermissionDeniedError):
+            return f"no access to {self.model} on {self.where}: {e.message}"
+        if isinstance(e, a.NotFoundError):
+            return f"model {self.model} not found on {self.where}"
+        if isinstance(e, a.RateLimitError):
+            return f"{self.where} rate limit, retrying shortly"
+        if isinstance(e, a.APIStatusError):
+            return f"{self.where} error {e.status_code}: {e.message}"
+        if isinstance(e, a.APIConnectionError):
+            return f"can't reach {self.where} (offline?)"
+        # Missing API key, botocore credential errors (expired SSO, no profile, ...)
+        name, msg = type(e).__name__, str(e)
+        if self.bedrock and ("Token" in name or "Credential" in name or "SSO" in name or "sso" in msg.lower()):
+            return "AWS SSO session expired — run: aws sso login"
+        if not self.bedrock and ("auth" in msg.lower() or "api_key" in msg.lower()):
+            return "no Anthropic credentials — set ANTHROPIC_API_KEY"
+        return f"{name}: {msg}"
+
+    def ask(self, system, prompt):
         try:
             r = self.create(
                 model=self.model,
@@ -104,28 +133,35 @@ class Claude:
                 output_config={"effort": "low", "format": {"type": "json_schema", "schema": SCHEMA}},
                 messages=[{"role": "user", "content": prompt}],
             )
-        except a.AuthenticationError:
-            raise RuntimeError(f"credentials rejected — {login}")
-        except a.PermissionDeniedError as e:
-            raise RuntimeError(f"no access to {self.model} on {self.where}: {e.message}")
-        except a.NotFoundError:
-            raise RuntimeError(f"model {self.model} not found on {self.where}")
-        except a.RateLimitError:
-            raise RuntimeError(f"{self.where} rate limit, retrying shortly")
-        except a.APIStatusError as e:
-            raise RuntimeError(f"{self.where} error {e.status_code}: {e.message}")
-        except a.APIConnectionError:
-            raise RuntimeError(f"can't reach {self.where} (offline?)")
-        except Exception as e:  # missing API key, botocore credential errors (expired SSO, no profile, ...)
-            name, msg = type(e).__name__, str(e)
-            if self.bedrock and ("Token" in name or "Credential" in name or "SSO" in name or "sso" in msg.lower()):
-                raise RuntimeError("AWS SSO session expired — run: aws sso login")
-            if not self.bedrock and ("auth" in msg.lower() or "api_key" in msg.lower()):
-                raise RuntimeError("no Anthropic credentials — set ANTHROPIC_API_KEY")
-            raise RuntimeError(f"{name}: {msg}")
+        except Exception as e:
+            raise RuntimeError(self.error_text(e))
         if r.stop_reason == "refusal":
             raise RuntimeError("model declined to summarise this part")
         return "".join(b.text for b in r.content if b.type == "text")
+
+    def stream(self, system, messages, max_tokens=4000, effort="low"):
+        """Yield the answer's text as it streams in. Raises RuntimeError on failure or refusal."""
+        kw = dict(model=self.model, max_tokens=max_tokens, system=system, messages=messages,
+                  output_config={"effort": effort})
+        if not self.bedrock and self.model.startswith("claude-sonnet-5-5"):
+            kw.update(betas=["server-side-fallback-2026-07-01"], fallbacks="default")
+        try:
+            if self.fallback_state is not None:
+                with self.fallback_state:   # follow-ups stay on whichever model accepted
+                    yield from self._stream(kw)
+            else:
+                yield from self._stream(kw)
+        except RuntimeError:
+            raise
+        except Exception as e:
+            raise RuntimeError(self.error_text(e))
+
+    def _stream(self, kw):
+        with self.client.beta.messages.stream(**kw) as s:
+            yield from s.text_stream
+            final = s.get_final_message()
+        if final.stop_reason == "refusal":
+            raise RuntimeError("the model declined to answer that")
 
 
 class Local:

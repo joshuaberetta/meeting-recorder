@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Record system audio (what you hear) + mic (what you say) into one .m4a.
-# Usage: record-meeting [-n] [-k] [-t] [-l] [-T] [-m] [-M] [-N] [-S | -s N] [name]
+# Usage: record-meeting [-n] [-k] [-t] [-l] [-T] [-a] [-m] [-M] [-N] [-S | -s N] [name]
 #   -n    notes mode: mic only, transcribed, no speaker labels, saved to ~/Recordings/Notes
 #   -k    also keep separate tracks (<name>.system.m4a / <name>.mic.m4a)
 #   -t    transcribe after recording (<name>.txt, You/Them labels)
 #   -l    live subtitles while recording; log kept as <name>.live.txt
 #   -T    live topics: current topic + key themes in the TUI, from the subtitles (implies -l);
 #         kept as <name>.topics.txt. Uses Claude (Bedrock or an Anthropic API key) or a local model
+#   -a    ask Claude about the meeting while recording: press a, type a question (implies -l);
+#         answered from the subtitles so far, Q&A kept as <name>.ask.txt
 #   -m    start with the mic muted (toggle with x)
 #   -M    don't sync the recorder's mute with Zoom / Teams / Meet
 #   -N    no noise reduction on the mic track (on by default)
@@ -14,7 +16,8 @@
 #   -s N  same as -S but with a known number of remote speakers (more accurate)
 #        record-meeting --recover              finish interrupted recordings
 #        record-meeting --setup-diarization    install the optional speaker-separation add-on
-# While recording: [m] mic, [x] mute, [s] mute sync on/off, [o] output, [b] bookmark, [t] topics, [q]/Ctrl-C stop.
+# While recording: [m] mic, [x] mute, [s] mute sync on/off, [o] output, [b] bookmark, [t] topics, [a] ask,
+#   [q]/Ctrl-C stop. Subtitles scroll like less: arrows / PgUp / PgDn / g / G, / search, n / N, Esc live.
 # Spelling fixes: ~/.config/meeting-recorder/vocab.txt ("Term" or "Term: misheard, variants")
 # Env: MEETING_RECORDINGS_DIR (default ~/Recordings/Meetings), MEETING_NOTES_DIR (default ~/Recordings/Notes)
 #      TRANSCRIBE_ENGINE  parakeet (default; NVIDIA Parakeet v3, 25 European languages, fast)
@@ -29,6 +32,8 @@
 #      TOPICS_MODEL       haiku (default), sonnet, or a model id
 #      TOPICS_LOCAL_MODEL local engine: a .gguf path or Hugging Face repo (default ggml-org/gemma-3-1b-it-GGUF)
 #      TOPICS_INTERVAL    seconds between topic updates (default 20, 45 for local)
+#      ASK_ENGINE         bedrock or anthropic for -a (default: TOPICS_ENGINE, else bedrock)
+#      ASK_MODEL          sonnet (default, Claude Sonnet 5.5), haiku, or a model id
 set -euo pipefail
 
 usage() { awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"; }
@@ -51,6 +56,7 @@ Options:
   -t    transcribe after recording
   -l    live subtitles while recording
   -T    live topics + key themes from the subtitles (Claude via AWS; TOPICS_ENGINE=anthropic|local)
+  -a    ask Claude about the meeting while recording (press a)
   -k    also keep the separate system / mic tracks
   -m    start with the mic muted
   -M    don't sync mute with Zoom / Teams / Meet
@@ -192,7 +198,7 @@ transcribe() {
     [[ -f "$src" ]] || continue
     local fx=""
     [[ $side == mic ]] && { off=$mic_ms; label=You; fx="$MIC_FX"; }
-    echo "Transcribing $label ($side audio)..." >&2
+    step "transcribing $label ($side audio)"
     "${FF[@]}" -i "$src" -af "adelay=${off}:all=1${fx}" -ar 16000 -ac 1 -c:a pcm_s16le "$S/$side.wav" || return 1
     if asr "$S/$side.wav" "$S/$side"; then
       [[ $side == mic ]] && csv_args+=(--you "$S/mic.csv") || csv_args+=(--them "$S/system.csv")
@@ -206,7 +212,7 @@ transcribe() {
   if (( DIARIZE )) && [[ ! -x "$DIARIZE_PY" ]]; then
     echo "  speaker separation not installed: record-meeting --setup-diarization" >&2
   elif (( DIARIZE )) && [[ -f "$SEG_MODEL" && -f "$EMB_MODEL" && -f "$S/system.wav" ]]; then
-    echo "Separating remote speakers..." >&2
+    step "separating remote speakers"
     if "$DIARIZE_PY" "$DIR/diarize.py" "$S/system.wav" "$SEG_MODEL" "$EMB_MODEL" "$S/speakers.csv" \
          "${SPEAKERS:-}" 2>"$S/diarize.log"; then
       csv_args+=(--speakers "$S/speakers.csv")
@@ -219,8 +225,12 @@ transcribe() {
   (( NOTES )) && extra+=(--no-labels)
   python3 "$DIR/transcript.py" --out "$BASE.txt" ${csv_args[@]+"${csv_args[@]}"} --bookmarks "$S/bookmarks.tsv" \
     --vocab "$VOCAB_FILE" ${extra[@]+"${extra[@]}"}
-  echo "Saved: $BASE.txt" >&2
+  saved transcript "$BASE.txt"
 }
+
+# Progress lines while saving: "  ✓ audio        /path" and "  … transcribing ...".
+saved() { printf '  \033[32m✓\033[0m %-11s %s\n' "$1" "$2" >&2; }
+step() { printf '  \033[90m… %s\033[0m\n' "$1" >&2; }
 
 # Encode (and optionally transcribe) a session dir; delete raw audio only if everything worked.
 finalize() {
@@ -230,7 +240,7 @@ finalize() {
   sys_ms=0; mic_ms=0
   [[ -f "$S/offsets" ]] && source "$S/offsets"
   local SYS="$S/system.caf" MIC="$S/mic.caf"
-  [[ -f "$SYS" || -f "$MIC" ]] && echo "Saving $(basename "$BASE")... (this takes a minute; Ctrl-C aborts)" >&2
+  [[ -f "$SYS" || -f "$MIC" ]] && printf '\nSaving \033[1m%s\033[0m \033[90m(takes a minute; Ctrl-C aborts, raw audio is kept)\033[0m\n' "$(basename "$BASE")" >&2
   MIC_FX=""
   if (( DENOISE )) && [[ -f "$MIC" ]]; then
     local f; f="$(mic_denoise_filter "$MIC")"
@@ -256,18 +266,20 @@ finalize() {
     rm -rf "$S"
     return 0
   fi
-  echo "Saved: $BASE.m4a" >&2
+  saved audio "$BASE.m4a"
 
-  if [[ -s "$S/live.txt" ]]; then cp "$S/live.txt" "$BASE.live.txt"; echo "Saved: $BASE.live.txt" >&2; fi
-  if [[ -s "$S/topics.txt" ]]; then cp "$S/topics.txt" "$BASE.topics.txt"; echo "Saved: $BASE.topics.txt" >&2; fi
+  if [[ -s "$S/live.txt" ]]; then cp "$S/live.txt" "$BASE.live.txt"; saved subtitles "$BASE.live.txt"; fi
+  if [[ -s "$S/topics.txt" ]]; then cp "$S/topics.txt" "$BASE.topics.txt"; saved topics "$BASE.topics.txt"; fi
+  if [[ -s "$S/ask.txt" ]]; then cp "$S/ask.txt" "$BASE.ask.txt"; saved questions "$BASE.ask.txt"; fi
 
   if (( TRANSCRIBE )); then
     transcribe "$S" || return 1
   elif [[ -s "$S/bookmarks.tsv" ]]; then
     python3 "$DIR/transcript.py" --out "$BASE.bookmarks.txt" --bookmarks "$S/bookmarks.tsv"
-    echo "Saved: $BASE.bookmarks.txt" >&2
+    saved bookmarks "$BASE.bookmarks.txt"
   fi
   rm -rf "$S"
+  printf 'Done. \033[90m%s\033[0m\n' "$(dirname "$BASE")" >&2
 }
 
 recover() {
@@ -282,6 +294,22 @@ recover() {
     finalize "${S%/}" || echo "  failed; raw audio kept in $S" >&2
   done
   (( found )) || echo "No interrupted recordings." >&2
+}
+
+# Ask sidecar (ask.py): answers questions typed in the TUI from $S/live.txt. Sets ASK_PID.
+start_ask() {
+  local S="$1" engine="${ASK_ENGINE:-${TOPICS_ENGINE:-bedrock}}"
+  [[ -z "${ASK_ENGINE:-}" && "$engine" == local ]] && engine=bedrock
+  case "$engine" in
+    bedrock|anthropic) ;;
+    *) echo "Ask: ASK_ENGINE must be bedrock or anthropic (got '$engine'); skipping." >&2; return 0 ;;
+  esac
+  command -v uv >/dev/null || { echo "Ask: uv not found (brew install uv); skipping." >&2; return 0; }
+  local pkg='anthropic>=2.21'; [[ "$engine" == bedrock ]] && pkg='anthropic[bedrock]>=2.21'
+  uv run -q --no-project --with "$pkg" python "$DIR/ask.py" "$S" --engine "$engine" \
+    --model "${ASK_MODEL:-sonnet}" --vocab "$VOCAB_FILE" --parent $$ >"$S/ask.log" 2>&1 &
+  ASK_PID=$!
+  CAPTURE_ARGS+=(--ask)
 }
 
 # Live topics sidecar (topics.py): follows $S/live.txt, writes $S/topics.json for the TUI.
@@ -326,14 +354,15 @@ main() {
     --help) usage; exit ;;
   esac
 
-  KEEP=0 TRANSCRIBE=0 LIVE=0 TOPICS=0 SPEAKERS="" DENOISE=1 MUTED=0 DIARIZE=0 MUTESYNC=1 NOTES=0
-  while getopts "nktlTmMNSs:h" opt; do
+  KEEP=0 TRANSCRIBE=0 LIVE=0 TOPICS=0 ASK=0 SPEAKERS="" DENOISE=1 MUTED=0 DIARIZE=0 MUTESYNC=1 NOTES=0
+  while getopts "nktlTamMNSs:h" opt; do
     case $opt in
       n) NOTES=1 ;;
       k) KEEP=1 ;;
       t) TRANSCRIBE=1 ;;
       l) LIVE=1 ;;
       T) TOPICS=1 LIVE=1 ;;
+      a) ASK=1 LIVE=1 ;;
       s) SPEAKERS="$OPTARG"; DIARIZE=1 ;;
       S) DIARIZE=1 ;;
       m) MUTED=1 ;;
@@ -383,10 +412,10 @@ main() {
     printf 'KEEP=%q\nTRANSCRIBE=%q\nSPEAKERS=%q\nDENOISE=%q\nDIARIZE=%q\nNOTES=%q\n' "$KEEP" "$TRANSCRIBE" "$SPEAKERS" "$DENOISE" "$DIARIZE" "$NOTES"
   } > "$S/session.env"
 
-  SERVER_PID="" TOPICS_PID="" LLM_PID=""
+  SERVER_PID="" TOPICS_PID="" LLM_PID="" ASK_PID=""
   cleanup() {
     local p
-    for p in $SERVER_PID $TOPICS_PID $LLM_PID; do kill "$p" 2>/dev/null || true; done
+    for p in $SERVER_PID $TOPICS_PID $LLM_PID $ASK_PID; do kill "$p" 2>/dev/null || true; done
   }
   trap cleanup EXIT
 
@@ -410,11 +439,12 @@ main() {
   fi
 
   (( TOPICS )) && start_topics "$S"
+  (( ASK )) && start_ask "$S"
 
   # Ctrl-C should stop the helper (which finalizes files), not kill this script.
   trap ':' INT
   "$BIN" ${CAPTURE_ARGS[@]+"${CAPTURE_ARGS[@]}"} "$S" || true
-  cleanup; SERVER_PID="" TOPICS_PID="" LLM_PID=""
+  cleanup; SERVER_PID="" TOPICS_PID="" LLM_PID="" ASK_PID=""
 
   # A Ctrl-C now still stops the running ffmpeg/ASR step; just remember it to say so.
   local interrupted=0

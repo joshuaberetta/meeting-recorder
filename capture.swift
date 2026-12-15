@@ -4,6 +4,8 @@
 // Mic mute follows Zoom / Teams / Google Meet (needs Accessibility permission); s toggles sync.
 // With --mic-only (personal notes), only the mic is captured and there's no mute sync.
 // Keys while recording: m = change mic, x = mute mic, o = change output, b = bookmark, q / Ctrl-C = stop.
+// With --ask, a asks Claude a question about the meeting so far (answered by ask.py).
+// Subtitles scroll like less: ↑/↓ j/k, PgUp/PgDn space, g/G, / search, n/N next/previous match, Esc = live.
 import AppKit
 import ApplicationServices
 import AVFoundation
@@ -436,8 +438,7 @@ final class LiveTranscriber {
                 .components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
                 .joined(separator: " ")
             guard Self.isSpeech(clean) else { return }
-            self.lines.append((speaker, clean))
-            if self.lines.count > 50 { self.lines.removeFirst() }
+            self.lines.append((speaker, clean))   // kept whole so the TUI can scroll back and search
             let el = Int(time.timeIntervalSince(self.start))
             let stamp = String(format: "[%02d:%02d:%02d]", el / 3600, el / 60 % 60, el % 60)
             if let h = try? FileHandle(forWritingTo: self.logURL) {
@@ -491,6 +492,54 @@ final class TopicsFeed {
         themes = obj["themes"] as? [String] ?? []
         status = obj["status"] as? String ?? ""
         if let t = obj["updated"] as? Double, t > 0 { updated = Date(timeIntervalSince1970: t) }
+    }
+}
+
+// MARK: - Ask Claude (answered by ask.py)
+
+/// Questions go to <outdir>/ask-q.jsonl; ask.py streams the answer into <outdir>/ask.json.
+final class AskFeed {
+    let questionsURL: URL
+    let answerURL: URL
+    private var mtime: Date?
+    private var nextID = 1
+    private(set) var asked = 0            // id of the last question sent
+    private(set) var id = 0               // id of the question the answer belongs to
+    private(set) var question = ""
+    private(set) var answer = ""
+    private(set) var status = ""
+    private(set) var done = true
+    private(set) var model = "Claude"
+
+    init(dir: URL) {
+        questionsURL = dir.appendingPathComponent("ask-q.jsonl")
+        answerURL = dir.appendingPathComponent("ask.json")
+        FileManager.default.createFile(atPath: questionsURL.path, contents: nil)
+    }
+
+    func send(_ q: String) {
+        guard let data = try? JSONSerialization.data(withJSONObject: ["id": nextID, "q": q]),
+              let h = try? FileHandle(forWritingTo: questionsURL) else { return }
+        h.seekToEndOfFile(); h.write(data + Data("\n".utf8)); try? h.close()
+        asked = nextID; nextID += 1
+        question = q; answer = ""; status = ""; done = false
+    }
+
+    func refresh() {
+        guard let m = (try? FileManager.default.attributesOfItem(atPath: answerURL.path))?[.modificationDate] as? Date,
+              m != mtime,
+              let data = try? Data(contentsOf: answerURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        mtime = m
+        if let s = obj["model"] as? String, !s.isEmpty { model = s }
+        let qid = obj["id"] as? Int ?? 0
+        if qid == 0 { status = obj["status"] as? String ?? ""; return }   // startup errors
+        guard qid == asked else { return }                                   // an older question
+        id = qid
+        question = obj["question"] as? String ?? question
+        answer = obj["answer"] as? String ?? ""
+        status = obj["status"] as? String ?? ""
+        done = obj["done"] as? Bool ?? true
     }
 }
 
@@ -681,7 +730,7 @@ func saveMic(_ uid: String) {
 
 enum PickKind { case mic, out }
 struct Picker { let kind: PickKind; let devices: [AudioDev]; var index: Int }
-enum Key { case up, down, esc, enter, char(Character) }
+enum Key { case up, down, pageUp, pageDown, home, end, esc, enter, char(Character) }
 
 /// Live level waveforms, active devices, device pickers and subtitles, drawn on stderr.
 final class UI {
@@ -723,6 +772,17 @@ final class UI {
     private var talkWarnUntil = Date.distantPast
     // Live topics panel (t to show / hide).
     private var showTopics = true
+    // Subtitle scrollback (less-style). subTop = first visible wrapped row; nil = follow live.
+    private var subTop: Int?
+    private var subRoom = 10
+    private var wrapped: [(entry: Int, text: String)] = []
+    private var wrapWidth = 0
+    private var search: String?           // search prompt being typed
+    private var query = ""                // last search, highlighted
+    private var matchEntry: Int?          // subtitle entry of the current match
+    private var searchInfo = ""
+    private var asking: String?           // question being typed (a)
+    private var showAnswer = false
 
     func run() {
         start = Date()
@@ -865,13 +925,27 @@ final class UI {
 
     private func handle(_ bytes: [UInt8]) {
         if note != nil { handleNote(bytes); render(); return }
+        if search != nil { handleSearch(bytes); render(); return }
+        if asking != nil { handleAsk(bytes); render(); return }
         var i = 0
         while i < bytes.count {
             let b = bytes[i]
             if b == 27 {
-                if i + 2 < bytes.count, bytes[i + 1] == 91 || bytes[i + 1] == 79 {  // ESC [ A / ESC O A
-                    if bytes[i + 2] == 65 { key(.up) } else if bytes[i + 2] == 66 { key(.down) }
-                    i += 3
+                if i + 2 < bytes.count, bytes[i + 1] == 91 || bytes[i + 1] == 79 {  // ESC [ … / ESC O …
+                    var j = i + 2
+                    while j < bytes.count, (48...57).contains(bytes[j]) || bytes[j] == 59 { j += 1 }
+                    guard j < bytes.count else { break }
+                    let params = String(decoding: bytes[(i + 2)..<j], as: UTF8.self)
+                    switch (bytes[j], params) {
+                    case (65, _): key(.up)
+                    case (66, _): key(.down)
+                    case (72, _), (126, "1"), (126, "7"): key(.home)
+                    case (70, _), (126, "4"), (126, "8"): key(.end)
+                    case (126, "5"): key(.pageUp)
+                    case (126, "6"): key(.pageDown)
+                    default: break
+                    }
+                    i = j + 1
                 } else {
                     key(.esc); i += 1
                 }
@@ -896,6 +970,104 @@ final class UI {
         let printable = bytes.filter { $0 >= 32 && $0 != 127 }
         if let str = String(bytes: printable, encoding: .utf8) { n.text += str }
         note = n
+    }
+
+    private enum LineEdit { case editing(String), submit(String), cancel }
+
+    /// One-line text input: Enter submits, Esc cancels, Backspace deletes; text decoded as UTF-8.
+    private func editLine(_ text: String, _ bytes: [UInt8]) -> LineEdit {
+        var t = text
+        for b in bytes {
+            switch b {
+            case 10, 13: return .submit(t)
+            case 27: return .cancel
+            case 127, 8: if !t.isEmpty { t.removeLast() }
+            default: break
+            }
+        }
+        let printable = bytes.filter { $0 >= 32 && $0 != 127 }
+        if let str = String(bytes: printable, encoding: .utf8) { t += str }
+        return .editing(t)
+    }
+
+    private func handleSearch(_ bytes: [UInt8]) {
+        switch editLine(search ?? "", bytes) {
+        case .editing(let t): search = t
+        case .cancel: search = nil
+        case .submit(let q):
+            search = nil
+            if !q.isEmpty { query = q; matchEntry = nil }
+            findMatch(older: true)
+        }
+    }
+
+    private func handleAsk(_ bytes: [UInt8]) {
+        switch editLine(asking ?? "", bytes) {
+        case .editing(let t): asking = t
+        case .cancel: asking = nil
+        case .submit(let q):
+            asking = nil
+            let q = q.trimmingCharacters(in: .whitespaces)
+            if !q.isEmpty, let ask { ask.send(q); showAnswer = true }
+        }
+    }
+
+    /// Jump to the next older (n) or newer (N) subtitle containing `query`, like less's ?pattern.
+    private func findMatch(older: Bool) {
+        guard let live, !query.isEmpty else { return }
+        let hits = live.lines.indices.filter { live.lines[$0].text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+        guard !hits.isEmpty else { searchInfo = "“\(query)” not found"; return }
+        let from = matchEntry ?? (older ? live.lines.count : -1)
+        guard let hit = older ? hits.last(where: { $0 < from }) : hits.first(where: { $0 > from }) else {
+            searchInfo = "“\(query)”: no \(older ? "older" : "newer") match"; return
+        }
+        matchEntry = hit
+        searchInfo = "“\(query)” \(hits.firstIndex(of: hit)! + 1)/\(hits.count)"
+        if let row = wrapped.firstIndex(where: { $0.entry == hit }) {
+            // Show the match with a couple of lines of context above it.
+            scrollTo(row - min(2, subRoom / 4))
+        }
+    }
+
+    private var subMaxTop: Int { max(0, wrapped.count - subRoom) }
+
+    /// Scroll the subtitles so `row` is at the top; reaching the bottom resumes following live.
+    private func scrollTo(_ row: Int) {
+        let top = min(max(0, row), subMaxTop)
+        subTop = top >= subMaxTop ? nil : top
+    }
+
+    private func scroll(_ by: Int) { scrollTo((subTop ?? subMaxTop) + by) }
+
+    private func backToLive() {
+        subTop = nil; query = ""; matchEntry = nil; searchInfo = ""
+    }
+
+    /// Subtitles word-wrapped to `width`, extended incrementally as new lines arrive.
+    private func wrapSubtitles(_ lines: [(speaker: String, text: String)], _ width: Int) {
+        if width != wrapWidth {
+            let topEntry = subTop.flatMap { $0 < wrapped.count ? wrapped[$0].entry : nil }
+            wrapped = []; wrapWidth = width
+            wrapSubtitles(lines, width)
+            if let topEntry { subTop = wrapped.firstIndex(where: { $0.entry == topEntry }) }
+            return
+        }
+        var e = (wrapped.last?.entry ?? -1) + 1
+        while e < lines.count {
+            let l = lines[e]
+            wrapped += wrap("\(l.speaker): \(l.text)", width).map { (e, $0) }
+            e += 1
+        }
+    }
+
+    private func highlight(_ s: String, _ q: String) -> String {
+        guard !q.isEmpty else { return s }
+        var out = "", rest = s[...]
+        while let r = rest.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]), !r.isEmpty {
+            out += rest[..<r.lowerBound] + "\u{1B}[7m" + rest[r] + "\u{1B}[27m"
+            rest = rest[r.upperBound...]
+        }
+        return out + rest
     }
 
     func toggleMute() {
@@ -972,8 +1144,28 @@ final class UI {
             case .char("o") where !micOnly: openPicker(.out)
             case .char(let c):
                 if let d = c.wholeNumberValue, d >= 1, d <= n { apply(p.devices[d - 1], p.kind); picker = nil }
+            default: break
             }
             return
+        }
+        if live != nil {   // subtitle scrollback, keys as in less
+            let page = max(1, subRoom - 1)
+            switch k {
+            case .up, .char("k"), .char("y"): scroll(-1); return
+            case .down, .char("j"), .char("e"): scroll(1); return
+            case .pageUp, .char("\u{02}"): scroll(-page); return                 // Ctrl-B
+            case .pageDown, .char(" "), .char("f"), .char("\u{06}"): scroll(page); return   // Ctrl-F
+            case .char("\u{15}"): scroll(-page / 2); return                      // Ctrl-U
+            case .char("\u{04}"): scroll(page / 2); return                       // Ctrl-D
+            case .home, .char("g"), .char("<"): scrollTo(0); return
+            case .end, .char("G"), .char(">"): subTop = nil; return
+            case .char("/"), .char("?"): search = ""; return
+            case .char("n"): findMatch(older: true); return
+            case .char("N"): findMatch(older: false); return
+            case .char("a") where ask != nil: asking = ""; return
+            case .esc: showAnswer = false; backToLive(); return
+            default: break
+            }
         }
         switch k {
         case .char("m"): openPicker(.mic)
@@ -1032,7 +1224,7 @@ final class UI {
     }
 
     private func render() {
-        guard tty else { return }
+        guard tty, running else { return }
         let (cols, height) = termSize()
         let width = max(10, cols - 16)
         let dim = { (s: String) in "\u{1B}[90m\(s)\u{1B}[0m" }
@@ -1041,6 +1233,7 @@ final class UI {
         var keysHelp = micOnly ? "m mic · x mute · b bookmark · q stop"
                                : "m mic · x mute · s sync · o output · b bookmark · q stop"
         if topics != nil { keysHelp = keysHelp.replacingOccurrences(of: "b bookmark", with: "b bookmark · t topics") }
+        if ask != nil { keysHelp = keysHelp.replacingOccurrences(of: "b bookmark", with: "b bookmark · a ask Claude") }
         var rows: [String] = micOnly ? [] : [
             line("OUT", sys, width),
             dim("     ↳ " + fit("\(outName) · all system audio is recorded", cols - 8)),
@@ -1106,16 +1299,53 @@ final class UI {
                     if !topics.status.isEmpty { rows.append(" " + dim(fit(topics.status, cols - 2))) }
                 }
             }
-            rows.append(" " + dim(fit(live.status.isEmpty ? "Live subtitles" : live.status, cols - 2)))
-            // Fill the rest of the screen with the most recent subtitles, word-wrapped.
-            let room = max(0, height - rows.count)
-            var sub: [String] = []
-            for l in live.lines.reversed() where sub.count < room {
-                let color = l.speaker == "You" ? "36" : "35"
-                let wrapped = wrap("\(l.speaker): \(l.text)", max(10, cols - 2))
-                sub.insert(contentsOf: wrapped.map { " \u{1B}[\(color)m\($0)\u{1B}[0m" }, at: 0)
+            if let ask {
+                ask.refresh()
+                let tag = " \u{1B}[1;36mAsk\u{1B}[0m "
+                if let q = asking {
+                    rows.append("")
+                    rows.append(tag + "\(q)\u{1B}[7m \u{1B}[0m  " + dim("Enter ask \(ask.model) · Esc cancel"))
+                } else if showAnswer && ask.asked > 0 {
+                    rows.append("")
+                    rows.append(tag + "\u{1B}[36m\(fit(ask.question, cols - 7))\u{1B}[0m")
+                    let lines = ask.answer.split(separator: "\n", omittingEmptySubsequences: false)
+                        .flatMap { $0.isEmpty ? [""] : wrap(String($0), max(10, cols - 4)) }
+                    let room = max(3, height / 2 - rows.count)
+                    for l in lines.prefix(room) { rows.append("   " + l) }
+                    var info: [String] = []
+                    if !ask.status.isEmpty { info.append(ask.status) }
+                    else if !ask.done { info.append(ask.answer.isEmpty ? "\(ask.model) is thinking…" : "…") }
+                    if lines.count > room { info.append("\(lines.count - room) more lines in ask.txt") }
+                    info.append("a ask again · Esc close")
+                    rows.append("   " + dim(fit(info.joined(separator: " · "), cols - 4)))
+                } else if !ask.status.isEmpty {
+                    rows.append(" " + dim(fit(ask.status, cols - 2)))
+                }
             }
-            rows += sub.suffix(room)
+            // Header: prompt while typing a search, else position / search state and scroll keys.
+            wrapSubtitles(live.lines, max(10, cols - 2))
+            subRoom = max(1, height - rows.count - 1)
+            if let s = subTop, s >= subMaxTop { subTop = nil }   // e.g. after a resize
+            var parts: [String] = []
+            if !live.status.isEmpty { parts.append(live.status) }
+            else if subTop == nil { parts.append("Live subtitles") }
+            if let s = subTop { parts.append("paused · \(subMaxTop - s) newer lines below") }
+            if !searchInfo.isEmpty { parts.append(searchInfo + " · n older · N newer") }
+            if !wrapped.isEmpty {
+                parts.append(subTop == nil ? "↑/PgUp scroll · / search" : "↑↓ PgUp/PgDn g/G · / search · Esc live")
+            }
+            if let q = search {
+                rows.append(" \u{1B}[1m/\u{1B}[0m\(q)\u{1B}[7m \u{1B}[0m  " + dim("Enter search older subtitles · Esc cancel"))
+            } else {
+                rows.append(" " + dim(fit(parts.joined(separator: " · "), cols - 2)))
+            }
+            // The rest of the screen: the newest subtitles, or the scrolled-to part.
+            let top = subTop ?? subMaxTop
+            for r in wrapped[top..<min(wrapped.count, top + subRoom)] {
+                let color = live.lines[r.entry].speaker == "You" ? "36" : "35"
+                let mark = r.entry == matchEntry ? "\u{1B}[33m▌\u{1B}[\(color)m" : " "
+                rows.append("\u{1B}[\(color)m\(mark)\(highlight(r.text, query))\u{1B}[0m")
+            }
         }
 
         // Redraw from the top-left every frame; never print more rows than fit.
@@ -1159,6 +1389,8 @@ if let i = args.firstIndex(of: "--live"), i + 1 < args.count {
     liveURL = URL(string: args[i + 1])
     args.removeSubrange(i...(i + 1))
 }
+var askEnabled = false
+if let i = args.firstIndex(of: "--ask") { askEnabled = true; args.remove(at: i) }
 var topicsPath: String? = nil
 if let i = args.firstIndex(of: "--topics"), i + 1 < args.count {
     topicsPath = args[i + 1]
@@ -1169,7 +1401,7 @@ if let i = args.firstIndex(of: "--live-worker"), i + 2 < args.count {
     args.removeSubrange(i...(i + 2))
 }
 guard let outPath = args.first(where: { !$0.hasPrefix("--") }) else {
-    fputs("usage: meeting-capture [--mic-only] [--muted] [--no-mute-sync] [--live <whisper-server url> | --live-worker <parakeet-worker> <model>] [--topics <topics.json>] <output-dir>\n", stderr)
+    fputs("usage: meeting-capture [--mic-only] [--muted] [--no-mute-sync] [--live <whisper-server url> | --live-worker <parakeet-worker> <model>] [--topics <topics.json>] [--ask] <output-dir>\n", stderr)
     exit(2)
 }
 
@@ -1189,6 +1421,7 @@ if let liveBackend {
     live = LiveTranscriber(backend: liveBackend, logURL: log)
 }
 let topics: TopicsFeed? = (live != nil ? topicsPath : nil).map { TopicsFeed(url: URL(fileURLWithPath: $0)) }
+let ask: AskFeed? = live != nil && askEnabled ? AskFeed(dir: URL(fileURLWithPath: outPath)) : nil
 let ui = UI()
 ui.preferredMic = initialMic
 recorder.micMuted = startMuted

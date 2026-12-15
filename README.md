@@ -32,6 +32,7 @@ No virtual audio drivers (BlackHole etc.), no per-call setup, no cloud.
   chime + banner warns you if you start talking while muted
 - **Live subtitles** (`-l`) with Parakeet running locally (~0.2 s per chunk)
 - **Live topics** (`-T`): the current topic and the meeting's key themes, updated from the subtitles
+- **Ask Claude** (`-a`): press `a` during the meeting and ask about it ("what did they say about the budget?", "action items so far?")
   every ~20 s by Claude Haiku or Sonnet (on Amazon Bedrock with your AWS login, or with an Anthropic
   API key) or a local model
 - **Transcripts** (`-t`) with `You` / `Them` labels from the separate tracks, echo removal,
@@ -75,6 +76,7 @@ rec standup            # record; Ctrl-C or q to stop
 rec -t standup         # …then transcribe
 rec -lt standup        # live subtitles while recording + final transcript
 rec -Tt standup        # live subtitles + current topic / key themes + transcript
+rec -Tat standup       # …and ask Claude questions about the meeting (a)
 rec -t -s 3 standup    # transcript with 3 remote speakers separated
 rec -n                 # personal notes: just you, talking to your Mac
 rec -ln ideas          # …with live subtitles
@@ -105,6 +107,7 @@ Mac don't end up in the transcript, and lines come out without a `You:` label.
 | `-t` | transcribe after recording |
 | `-l` | live subtitles while recording |
 | `-T` | live topics: current topic + key themes in the TUI (implies `-l`) |
+| `-a` | ask Claude about the meeting while recording: press `a` (implies `-l`) |
 | `-m` | start with the mic muted |
 | `-M` | don't sync mute with Zoom / Teams / Meet |
 | `-N` | disable mic noise reduction |
@@ -123,6 +126,9 @@ Mac don't end up in the transcript, and lines come out without a `You:` label.
 | `s` | turn mute sync with the meeting app on / off |
 | `b` | bookmark this moment, optionally type a note |
 | `t` | show / hide the topics panel (`-T`) |
+| `a` | ask Claude a question about the meeting so far (`-a`); Esc closes the answer |
+| ↑/↓ `j`/`k`, PgUp/PgDn `space`, `g`/`G` | scroll back through the subtitles (`-l`); the view pauses while you read, `G` or Esc goes back to live |
+| `/` then text, Enter | search the subtitles (newest match first, highlighted); `n` older match, `N` newer, Esc clears |
 | `q` / Ctrl-C | stop and save |
 
 ### Transcript example
@@ -207,6 +213,19 @@ Problems (expired SSO login, missing API key, model still loading) show up in th
 recording and subtitles carry on regardless. The sidecar's log is `topics.log` in the session dir
 while recording.
 
+## Ask Claude
+
+With `-a`, press `a`, type a question and hit Enter. Claude Sonnet 5.5 answers from the live
+subtitles so far, streaming the answer into a panel above them. It remembers your earlier
+questions, so follow-ups like "and who owns that?" work. Ask again with `a`; Esc closes the panel.
+When you stop, the questions and answers are saved as `<name>.ask.txt`, each stamped with how far
+into the meeting it was asked.
+
+It uses the same setup as live topics: `ASK_ENGINE` is `bedrock` or `anthropic` and defaults to
+`TOPICS_ENGINE` (the `local` engine isn't supported for this; it falls back to Bedrock).
+`ASK_MODEL=haiku` is faster and cheaper. Each question sends the whole transcript so far. The log
+is `ask.log` in the session dir while recording.
+
 ## How it works
 
 - `capture.swift` — ScreenCaptureKit stream with system audio + microphone. Writes each side to
@@ -222,6 +241,8 @@ while recording.
 - `topics.py` — with `-T`, follows the live subtitle log and asks the model for the current topic
   and key themes (passing its previous answer so the list stays stable), writing `topics.json` for
   the TUI and `topics.txt` for the recording. Runs as a sidecar so a slow model never stalls capture.
+- `ask.py` — with `-a`, answers the questions the TUI appends to `ask-q.jsonl`, streaming each
+  answer into `ask.json` for the TUI and logging it to `ask.txt`. Shares the Claude client in `topics.py`.
 - `diarize.py` — optional speaker diarization with [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)
   (pyannote segmentation + speaker embeddings), run in its own venv.
 
