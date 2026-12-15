@@ -174,6 +174,7 @@ def main():
     ap.add_argument("--bookmarks")
     ap.add_argument("--vocab")
     ap.add_argument("--keep-fillers", action="store_true")
+    ap.add_argument("--no-labels", action="store_true", help="omit speaker labels (personal notes)")
     a = ap.parse_args()
 
     vocab = load_vocab(a.vocab)
@@ -216,7 +217,8 @@ def main():
             if label == "★":
                 f.write(f"[{ts(start)}] ★ Bookmark: {texts[0] or '(no note)'}\n\n")
             else:
-                f.write(f"[{ts(start)}] {label}: {' '.join(texts)}\n\n")
+                who = "" if a.no_labels else f"{label}: "
+                f.write(f"[{ts(start)}] {who}{' '.join(texts)}\n\n")
 
 
 if __name__ == "__main__":

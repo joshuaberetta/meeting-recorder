@@ -2,6 +2,7 @@
 // Writes <outdir>/system.caf, <outdir>/mic.caf and <outdir>/offsets (start offsets in ms).
 // With --live <url>, posts speech chunks to whisper-server and shows subtitles (log: <outdir>/live.txt).
 // Mic mute follows Zoom / Teams / Google Meet (needs Accessibility permission); s toggles sync.
+// With --mic-only (personal notes), only the mic is captured and there's no mute sync.
 // Keys while recording: m = change mic, x = mute mic, o = change output, b = bookmark, q / Ctrl-C = stop.
 import AppKit
 import ApplicationServices
@@ -39,7 +40,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             throw NSError(domain: "capture", code: 1, userInfo: [NSLocalizedDescriptionKey: "No display found"])
         }
         let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
-        cfg.capturesAudio = true
+        cfg.capturesAudio = !micOnly
         cfg.captureMicrophone = true
         cfg.microphoneCaptureDeviceID = micUID  // nil = system default input
         cfg.excludesCurrentProcessAudio = true
@@ -52,7 +53,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
+        if !micOnly { try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue) }
         try s.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue)
         try await s.startCapture()
         stream = s
@@ -698,7 +699,7 @@ final class UI {
         start = Date()
         lastMicSound = start; lastOutSound = start
         guard tty else {
-            fputs("Recording system audio + mic. Ctrl-C to stop.\n", stderr)
+            fputs(micOnly ? "Recording mic. Ctrl-C to stop.\n" : "Recording system audio + mic. Ctrl-C to stop.\n", stderr)
             return
         }
         running = true
@@ -733,7 +734,7 @@ final class UI {
         picker = nil
         tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios)
         fputs("\u{1B}[?25h\u{1B}[?1049l", stderr)  // show cursor, leave alternate screen
-        fputs("Recorded \(clock()) · mic: \(micName) · output: \(outName)\n", stderr)
+        fputs("Recorded \(clock()) · mic: \(micName)\(micOnly ? "" : " · output: \(outName)")\n", stderr)
     }
 
     private func clock() -> String { Self.hms(Int(Date().timeIntervalSince(start))) }
@@ -939,7 +940,7 @@ final class UI {
             case .char("k"): p.index = (p.index - 1 + n) % n; picker = p
             case .char("j"): p.index = (p.index + 1) % n; picker = p
             case .char("m"): openPicker(.mic)
-            case .char("o"): openPicker(.out)
+            case .char("o") where !micOnly: openPicker(.out)
             case .char(let c):
                 if let d = c.wholeNumberValue, d >= 1, d <= n { apply(p.devices[d - 1], p.kind); picker = nil }
             }
@@ -947,11 +948,11 @@ final class UI {
         }
         switch k {
         case .char("m"): openPicker(.mic)
-        case .char("o"): openPicker(.out)
+        case .char("o") where !micOnly: openPicker(.out)
         case .char("q"): shutdown()
         case .char("b"): startBookmark()
         case .char("x"): toggleMute()
-        case .char("s"): toggleSync()
+        case .char("s") where !micOnly: toggleSync()
         default: break
         }
     }
@@ -1006,14 +1007,19 @@ final class UI {
         let width = max(10, cols - 16)
         let dim = { (s: String) in "\u{1B}[90m\(s)\u{1B}[0m" }
 
-        var rows = [
+        let micInfo = micOnly ? "\(micName) · notes (mic only)" : "\(micName) · \(syncLabel)"
+        let keysHelp = micOnly ? "m mic · x mute · b bookmark · q stop"
+                               : "m mic · x mute · s sync · o output · b bookmark · q stop"
+        var rows: [String] = micOnly ? [] : [
             line("OUT", sys, width),
             dim("     ↳ " + fit("\(outName) · all system audio is recorded", cols - 8)),
+        ]
+        rows += [
             line("MIC", mic, width),
             recorder.micMuted
-                ? "     \u{1B}[41;97m MUTED \u{1B}[0m " + dim(fit("\(micName) · \(syncLabel) · x to unmute", cols - 14))
-                : dim("     ↳ " + fit("\(micName) · \(syncLabel)", cols - 8)),
-            " \u{1B}[31m●\u{1B}[0m REC \(clock())   " + dim("m mic · x mute · s sync · o output · b bookmark · q stop"),
+                ? "     \u{1B}[41;97m MUTED \u{1B}[0m " + dim(fit("\(micInfo) · x to unmute", cols - 14))
+                : dim("     ↳ " + fit(micInfo, cols - 8)),
+            " \u{1B}[31m●\u{1B}[0m REC \(clock())   " + dim(keysHelp),
         ]
         if Date() < talkWarnUntil {
             var where_ = "press x to unmute the recording"
@@ -1024,7 +1030,7 @@ final class UI {
         let micQuiet = Int(Date().timeIntervalSince(lastMicSound))
         let outQuiet = Int(Date().timeIntervalSince(lastOutSound))
         if micQuiet >= 60 && !recorder.micMuted { rows.append(yellow("⚠ MIC silent for \(micQuiet)s — wrong mic, hardware mute or disconnected? (m to change)")) }
-        if outQuiet >= 60 { rows.append(yellow("⚠ No meeting audio for \(outQuiet)s — is the call playing on this Mac?")) }
+        if outQuiet >= 60 && !micOnly { rows.append(yellow("⚠ No meeting audio for \(outQuiet)s — is the call playing on this Mac?")) }
         if Date() < messageUntil {
             rows.append(messageWarn ? yellow(message) : " \u{1B}[32m\(fit(message, cols - 2))\u{1B}[0m")
         }
@@ -1089,8 +1095,9 @@ if args.first == "--probe-mute" {   // debugging aid: print what the mute watche
 }
 var liveURL: URL? = nil
 let startMuted = args.contains("--muted")
-let noMuteSync = args.contains("--no-mute-sync")
-args.removeAll { $0 == "--no-mute-sync" }
+let micOnly = args.contains("--mic-only")
+let noMuteSync = micOnly || args.contains("--no-mute-sync")
+args.removeAll { $0 == "--no-mute-sync" || $0 == "--mic-only" }
 args.removeAll { $0 == "--muted" }
 var liveWorker: (String, String)? = nil
 if let i = args.firstIndex(of: "--live"), i + 1 < args.count {
@@ -1102,7 +1109,7 @@ if let i = args.firstIndex(of: "--live-worker"), i + 2 < args.count {
     args.removeSubrange(i...(i + 2))
 }
 guard let outPath = args.first(where: { !$0.hasPrefix("--") }) else {
-    fputs("usage: meeting-capture [--live <whisper-server url> | --live-worker <parakeet-worker> <model>] <output-dir>\n", stderr)
+    fputs("usage: meeting-capture [--mic-only] [--muted] [--no-mute-sync] [--live <whisper-server url> | --live-worker <parakeet-worker> <model>] <output-dir>\n", stderr)
     exit(2)
 }
 

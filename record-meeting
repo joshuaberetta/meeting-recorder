@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Record system audio (what you hear) + mic (what you say) into one .m4a.
-# Usage: record-meeting [-k] [-t] [-l] [-m] [-M] [-N] [-S | -s N] [name]
+# Usage: record-meeting [-n] [-k] [-t] [-l] [-m] [-M] [-N] [-S | -s N] [name]
+#   -n    notes mode: mic only, transcribed, no speaker labels, saved to ~/Recordings/Notes
 #   -k    also keep separate tracks (<name>.system.m4a / <name>.mic.m4a)
 #   -t    transcribe after recording (<name>.txt, You/Them labels)
 #   -l    live subtitles while recording; log kept as <name>.live.txt
@@ -13,7 +14,7 @@
 #        record-meeting --setup-diarization    install the optional speaker-separation add-on
 # While recording: [m] mic, [x] mute, [s] mute sync on/off, [o] output, [b] bookmark, [q]/Ctrl-C stop.
 # Spelling fixes: ~/.config/meeting-recorder/vocab.txt ("Term" or "Term: misheard, variants")
-# Env: MEETING_RECORDINGS_DIR (default ~/Recordings/Meetings)
+# Env: MEETING_RECORDINGS_DIR (default ~/Recordings/Meetings), MEETING_NOTES_DIR (default ~/Recordings/Notes)
 #      TRANSCRIBE_ENGINE  parakeet (default; NVIDIA Parakeet v3, 25 European languages, fast)
 #                         or whisper (any language; WHISPER_USE_VOCAB=1 also sends vocab as a prompt)
 #      LIVE_ENGINE        parakeet (default) or whisper
@@ -25,10 +26,43 @@ set -euo pipefail
 
 usage() { awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"; }
 
+# Short help for -h: the everyday flags. --help prints the full header above.
+short_help() {
+  local me; me="$(basename "$0")"
+  cat <<EOF
+Record a meeting (system audio + mic) or personal notes (mic only).
+
+Usage: $me [options] [name]
+
+  $me standup         record a meeting; q or Ctrl-C to stop
+  $me -t standup      …then transcribe it (You / Them)
+  $me -lt standup     live subtitles + transcript
+  $me -n              personal notes: mic only, transcribed, saved to ~/Recordings/Notes
+
+Options:
+  -n    notes mode (mic only, always transcribed, no speaker labels)
+  -t    transcribe after recording
+  -l    live subtitles while recording
+  -k    also keep the separate system / mic tracks
+  -m    start with the mic muted
+  -M    don't sync mute with Zoom / Teams / Meet
+  -N    no mic noise reduction
+  -S    with -t: separate remote speakers (-s N if you know how many)
+  -h    this help (--help for everything, incl. environment variables)
+
+  --recover              finish recordings interrupted by a crash
+  --setup-diarization    install the speaker-separation add-on
+
+Keys: m mic · x mute · s mute sync · o output · b bookmark · q stop
+EOF
+}
+
 DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 SRC="$DIR/capture.swift"
 BIN="$DIR/.build/meeting-capture"
 OUT_ROOT="${MEETING_RECORDINGS_DIR:-$HOME/Recordings/Meetings}"
+NOTES_ROOT="${MEETING_NOTES_DIR:-$HOME/Recordings/Notes}"
+# Unfinished sessions (meetings and notes) all live here, so --recover finds both.
 SESSIONS="$OUT_ROOT/.incomplete"
 LANG_OPT="${WHISPER_LANG:-auto}"
 MODELS_DIR="${WHISPER_MODELS_DIR:-$HOME/.local/share/whisper-models}"
@@ -172,6 +206,7 @@ transcribe() {
   fi
   local extra=()
   [[ "${KEEP_FILLERS:-0}" == 1 ]] && extra+=(--keep-fillers)
+  (( NOTES )) && extra+=(--no-labels)
   python3 "$DIR/transcript.py" --out "$BASE.txt" ${csv_args[@]+"${csv_args[@]}"} --bookmarks "$S/bookmarks.tsv" \
     --vocab "$VOCAB_FILE" ${extra[@]+"${extra[@]}"}
   echo "Saved: $BASE.txt" >&2
@@ -179,7 +214,7 @@ transcribe() {
 
 # Encode (and optionally transcribe) a session dir; delete raw audio only if everything worked.
 finalize() {
-  local S="$1" BASE KEEP=0 TRANSCRIBE=0 SPEAKERS="" DENOISE=1 DIARIZE=0
+  local S="$1" BASE KEEP=0 TRANSCRIBE=0 SPEAKERS="" DENOISE=1 DIARIZE=0 NOTES=0
   # shellcheck disable=SC1091
   source "$S/session.env"
   sys_ms=0; mic_ms=0
@@ -203,7 +238,7 @@ finalize() {
     fi
   elif [[ -f "$SYS" || -f "$MIC" ]]; then
     local ONLY="$SYS" fx=""; [[ -f "$MIC" ]] && { ONLY="$MIC"; fx="${MIC_FX#,}"; }
-    echo "Warning: only one track was captured ($(basename "$ONLY"))." >&2
+    (( NOTES )) || echo "Warning: only one track was captured ($(basename "$ONLY"))." >&2
     "${FF[@]}" -i "$ONLY" ${fx:+-af "$fx"} "${AAC[@]}" "$BASE.m4a" || return 1
   else
     echo "Nothing was recorded." >&2
@@ -243,12 +278,14 @@ main() {
   case "${1:-}" in
     --recover) recover; exit ;;
     --setup-diarization) setup_diarization; exit ;;
+    -h) short_help; exit ;;
     --help) usage; exit ;;
   esac
 
-  KEEP=0 TRANSCRIBE=0 LIVE=0 SPEAKERS="" DENOISE=1 MUTED=0 DIARIZE=0 MUTESYNC=1
-  while getopts "ktlmMNSs:h" opt; do
+  KEEP=0 TRANSCRIBE=0 LIVE=0 SPEAKERS="" DENOISE=1 MUTED=0 DIARIZE=0 MUTESYNC=1 NOTES=0
+  while getopts "nktlmMNSs:h" opt; do
     case $opt in
+      n) NOTES=1 ;;
       k) KEEP=1 ;;
       t) TRANSCRIBE=1 ;;
       l) LIVE=1 ;;
@@ -257,11 +294,16 @@ main() {
       m) MUTED=1 ;;
       M) MUTESYNC=0 ;;
       N) DENOISE=0 ;;
-      *) usage; exit 2 ;;
+      h) short_help; exit 0 ;;
+      *) short_help >&2; exit 2 ;;
     esac
   done
   shift $((OPTIND - 1))
-  NAME="${1:-meeting}"
+  if (( NOTES )); then
+    # Notes are for transcribing yourself: always transcribe, no system audio, no call to sync with.
+    TRANSCRIBE=1 MUTESYNC=0 DIARIZE=0 SPEAKERS="" KEEP=0
+  fi
+  NAME="${1:-$( (( NOTES )) && echo notes || echo meeting)}"
   NAME="${NAME// /-}"
 
   if [[ ! -x "$BIN" || "$SRC" -nt "$BIN" ]]; then
@@ -284,14 +326,16 @@ main() {
   # Raw audio is written straight into a session dir next to the recordings and only removed
   # after the final files are written, so a crash never loses the meeting.
   STAMP="$(date +%Y-%m-%d_%H%M%S)"
-  BASE="$OUT_ROOT/${STAMP%??}_${NAME}"
-  [[ -e "$BASE.m4a" ]] && BASE="$OUT_ROOT/${STAMP}_${NAME}"   # two recordings in the same minute
+  local root="$OUT_ROOT"; (( NOTES )) && root="$NOTES_ROOT"
+  mkdir -p "$root"
+  BASE="$root/${STAMP%??}_${NAME}"
+  [[ -e "$BASE.m4a" ]] && BASE="$root/${STAMP}_${NAME}"   # two recordings in the same minute
   S="$SESSIONS/${STAMP}_${NAME}"
   mkdir -p "$S"
   echo $$ > "$S/pid"
   {
     printf 'BASE=%q\n' "$BASE"
-    printf 'KEEP=%q\nTRANSCRIBE=%q\nSPEAKERS=%q\nDENOISE=%q\nDIARIZE=%q\n' "$KEEP" "$TRANSCRIBE" "$SPEAKERS" "$DENOISE" "$DIARIZE"
+    printf 'KEEP=%q\nTRANSCRIBE=%q\nSPEAKERS=%q\nDENOISE=%q\nDIARIZE=%q\nNOTES=%q\n' "$KEEP" "$TRANSCRIBE" "$SPEAKERS" "$DENOISE" "$DIARIZE" "$NOTES"
   } > "$S/session.env"
 
   SERVER_PID=""
@@ -299,6 +343,7 @@ main() {
   trap cleanup EXIT
 
   CAPTURE_ARGS=()
+  (( NOTES )) && CAPTURE_ARGS+=(--mic-only)
   (( MUTED )) && CAPTURE_ARGS+=(--muted)
   (( MUTESYNC )) || CAPTURE_ARGS+=(--no-mute-sync)
   if (( LIVE )) && [[ "$LIVE_ENGINE" == parakeet ]] && build_worker; then

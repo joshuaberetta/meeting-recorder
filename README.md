@@ -30,6 +30,7 @@ No virtual audio drivers (BlackHole etc.), no per-call setup, no cloud.
 - **Live subtitles** (`-l`) with Parakeet running locally (~0.2 s per chunk)
 - **Transcripts** (`-t`) with `You` / `Them` labels from the separate tracks, echo removal,
   bookmarks inline, filler words (um, uh) removed, and custom spelling fixes
+- **Notes mode** (`-n`): dictate to your Mac — mic only, transcribed, no speaker labels
 - **Optional speaker separation** (`-S`) of remote participants into `Them 1`, `Them 2`, …
 - **Noise reduction** on your mic track (on by default)
 - **Crash-safe**: raw audio is kept until the final files are written; `--recover` finishes interrupted sessions
@@ -65,6 +66,9 @@ rec standup            # record; Ctrl-C or q to stop
 rec -t standup         # …then transcribe
 rec -lt standup        # live subtitles while recording + final transcript
 rec -t -s 3 standup    # transcript with 3 remote speakers separated
+rec -n                 # personal notes: just you, talking to your Mac
+rec -ln ideas          # …with live subtitles
+rec -h                 # main flags and usage (--help for everything)
 ```
 
 Output goes to `~/Recordings/Meetings/` (override with `MEETING_RECORDINGS_DIR`):
@@ -77,10 +81,15 @@ Output goes to `~/Recordings/Meetings/` (override with `MEETING_RECORDINGS_DIR`)
 | `….system.m4a` / `….mic.m4a` | separate tracks (`-k`) |
 | `….bookmarks.txt` | bookmarks, when not transcribing |
 
+Notes (`-n`) go to `~/Recordings/Notes/` instead (override with `MEETING_NOTES_DIR`) as
+`<date>_<time>_notes.m4a` + `.txt`. Only the mic is recorded, so music or videos playing on the
+Mac don't end up in the transcript, and lines come out without a `You:` label.
+
 ### Options
 
 | Flag | |
 |---|---|
+| `-n` | notes mode: mic only, always transcribed, no labels, no mute sync, saved to `~/Recordings/Notes` |
 | `-k` | also keep the separate system / mic tracks |
 | `-t` | transcribe after recording |
 | `-l` | live subtitles while recording |
