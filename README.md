@@ -168,6 +168,45 @@ Whisper large-v3-turbo, didn't hallucinate, and didn't drop quiet stretches. Liv
 **Whisper large-v3-turbo** (`TRANSCRIBE_ENGINE=whisper`) — any language. Slower, and prone to
 inventing text (e.g. fake speaker names), especially when given a prompt.
 
+## Live topics
+
+`-T` adds a panel above the live subtitles with what's being discussed **now** and the meeting's
+**key themes** so far. Every ~20 s, when there's new speech, the subtitles go to a model together
+with its previous answer, so themes keep their wording and the topic only changes when the
+conversation moves on. Press `t` to hide the panel. When you stop, `<name>.topics.txt` gets the
+final themes and a timestamped timeline of topic changes, which works as a rough agenda:
+
+```
+Themes:
+  - Form builder migration to React
+  - Skip logic editor complexity
+  - Hosting cost increase
+
+Topics:
+[00:00:12] Form builder migration to React
+[00:00:31] Skip logic editor edge cases
+[00:01:02] AWS hosting costs doubling
+```
+
+Pick where the model runs with `TOPICS_ENGINE`:
+
+| Engine | Setup | Notes |
+|---|---|---|
+| `bedrock` (default) | AWS credentials with Bedrock access: `aws sso login`, `AWS_PROFILE`, `AWS_REGION` (default `us-east-1`) | Claude Haiku 5.5 by default, `TOPICS_MODEL=sonnet` for Sonnet 5.5 |
+| `anthropic` | `ANTHROPIC_API_KEY` (or `ant auth login`) | Same models via the Claude API; Sonnet falls back to another model if it declines a request |
+| `local` | `brew install llama.cpp`; `TOPICS_LOCAL_MODEL` = a `.gguf` path or Hugging Face repo | Nothing leaves the Mac. Default `ggml-org/gemma-3-1b-it-GGUF` (~1 GB RAM, downloaded on first use) |
+
+```bash
+rec -T standup                                    # Claude Haiku on Bedrock
+TOPICS_MODEL=sonnet rec -T standup                # Sonnet on Bedrock
+TOPICS_ENGINE=anthropic rec -T standup            # Claude API key
+TOPICS_ENGINE=local TOPICS_LOCAL_MODEL=~/models/some-model.gguf rec -T standup
+```
+
+Problems (expired SSO login, missing API key, model still loading) show up in the panel; the
+recording and subtitles carry on regardless. The sidecar's log is `topics.log` in the session dir
+while recording.
+
 ## How it works
 
 - `capture.swift` — ScreenCaptureKit stream with system audio + microphone. Writes each side to
