@@ -13,7 +13,10 @@ No virtual audio drivers (BlackHole etc.), no per-call setup, no cloud.
      ↳ Headphones · all system audio is recorded
  MIC ▁▂▁▃▅▄▂▁▁▁▃▅▆▄▂▁▁▁▂▁▁▂▃▅▄▂▁▁▁▂▃▅   -31 dB
      ↳ MacBook Air Microphone
- ● REC 00:03:12   m mic · x mute · o output · b bookmark · q stop
+ ● REC 00:03:12   m mic · x mute · o output · b bookmark · t topics · q stop
+
+ Now    Hosting budget and AWS costs · 8s ago
+ Themes Form builder migration to React  ·  Q2 deadline  ·  AWS cost increase
 
  Live subtitles
  Them: So basically what we are doing is making layers of different data sets.
@@ -28,6 +31,9 @@ No virtual audio drivers (BlackHole etc.), no per-call setup, no cloud.
 - **Mute follows your call**: muting in Zoom, Teams or Google Meet mutes your track too, and a
   chime + banner warns you if you start talking while muted
 - **Live subtitles** (`-l`) with Parakeet running locally (~0.2 s per chunk)
+- **Live topics** (`-T`): the current topic and the meeting's key themes, updated from the subtitles
+  every ~20 s by Claude Haiku or Sonnet (on Amazon Bedrock with your AWS login, or with an Anthropic
+  API key) or a local model
 - **Transcripts** (`-t`) with `You` / `Them` labels from the separate tracks, echo removal,
   bookmarks inline, filler words (um, uh) removed, and custom spelling fixes
 - **Notes mode** (`-n`): dictate to your Mac — mic only, transcribed, no speaker labels
@@ -42,6 +48,9 @@ No virtual audio drivers (BlackHole etc.), no per-call setup, no cloud.
 - Xcode Command Line Tools (`xcode-select --install`) for `swiftc`
 - [ffmpeg](https://ffmpeg.org): `brew install ffmpeg`
 - For transcription / subtitles: `brew install whisper.cpp`
+- For live topics with Claude: [uv](https://github.com/astral-sh/uv), plus AWS credentials with
+  Bedrock access (e.g. `aws sso login`) or, with `TOPICS_ENGINE=anthropic`, an `ANTHROPIC_API_KEY`;
+  with `TOPICS_ENGINE=local`: `brew install llama.cpp`
 - For speaker separation (optional): [uv](https://github.com/astral-sh/uv) (`brew install uv`)
 
 ## Install
@@ -65,6 +74,7 @@ mute button). Check what it sees with `.build/meeting-capture --probe-mute` duri
 rec standup            # record; Ctrl-C or q to stop
 rec -t standup         # …then transcribe
 rec -lt standup        # live subtitles while recording + final transcript
+rec -Tt standup        # live subtitles + current topic / key themes + transcript
 rec -t -s 3 standup    # transcript with 3 remote speakers separated
 rec -n                 # personal notes: just you, talking to your Mac
 rec -ln ideas          # …with live subtitles
@@ -78,6 +88,7 @@ Output goes to `~/Recordings/Meetings/` (override with `MEETING_RECORDINGS_DIR`)
 | `2026-01-14_0930_standup.m4a` | mixed recording |
 | `….txt` | transcript (`-t`) |
 | `….live.txt` | live subtitle log (`-l`) |
+| `….topics.txt` | key themes + a timeline of topic changes (`-T`) |
 | `….system.m4a` / `….mic.m4a` | separate tracks (`-k`) |
 | `….bookmarks.txt` | bookmarks, when not transcribing |
 
@@ -93,6 +104,7 @@ Mac don't end up in the transcript, and lines come out without a `You:` label.
 | `-k` | also keep the separate system / mic tracks |
 | `-t` | transcribe after recording |
 | `-l` | live subtitles while recording |
+| `-T` | live topics: current topic + key themes in the TUI (implies `-l`) |
 | `-m` | start with the mic muted |
 | `-M` | don't sync mute with Zoom / Teams / Meet |
 | `-N` | disable mic noise reduction |
@@ -110,6 +122,7 @@ Mac don't end up in the transcript, and lines come out without a `You:` label.
 | `x` | mute / unmute your mic (your track records silence, timeline stays aligned) |
 | `s` | turn mute sync with the meeting app on / off |
 | `b` | bookmark this moment, optionally type a note |
+| `t` | show / hide the topics panel (`-T`) |
 | `q` / Ctrl-C | stop and save |
 
 ### Transcript example
@@ -139,6 +152,10 @@ Bookmarks:
 | `WHISPER_MODEL` | final transcription model, default `large-v3-turbo-q5_0` |
 | `WHISPER_LIVE_MODEL` | live subtitle model, default `small-q5_1` |
 | `WHISPER_MODELS_DIR` | where all models live, default `~/.local/share/whisper-models` (downloaded on first use) |
+| `TOPICS_ENGINE` | `bedrock` (default; Claude on Bedrock with your AWS credentials — `AWS_PROFILE`, `AWS_REGION`), `anthropic` (Claude API with `ANTHROPIC_API_KEY`) or `local` |
+| `TOPICS_MODEL` | `haiku` (default), `sonnet`, or a model id |
+| `TOPICS_LOCAL_MODEL` | local engine: a `.gguf` path or Hugging Face repo, default `ggml-org/gemma-3-1b-it-GGUF` |
+| `TOPICS_INTERVAL` | seconds between topic updates, default 20 (45 for local) |
 | `MEETING_DENOISE_MODEL` | path to an RNNoise `.rnnn` model to use instead of the FFT denoiser |
 
 ## Engines
@@ -163,6 +180,9 @@ inventing text (e.g. fake speaker names), especially when given a prompt.
 - `record-meeting` — wrapper: session management, ffmpeg mixing / denoising, transcription, recovery.
 - `transcript.py` — merges both tracks' transcripts, removes mic lines that are just the meeting
   audio leaking in, strips fillers, fixes vocabulary, inserts bookmarks, applies speaker labels.
+- `topics.py` — with `-T`, follows the live subtitle log and asks the model for the current topic
+  and key themes (passing its previous answer so the list stays stable), writing `topics.json` for
+  the TUI and `topics.txt` for the recording. Runs as a sidecar so a slow model never stalls capture.
 - `diarize.py` — optional speaker diarization with [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)
   (pyannote segmentation + speaker embeddings), run in its own venv.
 
@@ -171,4 +191,7 @@ inventing text (e.g. fake speaker names), especially when given a prompt.
 - Recording people may require their consent where you live — tell participants.
 - Output selection changes the macOS default output; apps set to a specific speaker won't follow,
   but all system audio is captured regardless of the output device.
-- Everything runs locally; nothing is uploaded.
+- Everything runs locally; nothing is uploaded — except with `-T` on the `bedrock` (default) or
+  `anthropic` engines, which send the live subtitle text (not audio) to Claude on Amazon Bedrock in
+  your AWS account or to the Claude API.
+  Use `TOPICS_ENGINE=local` to keep that on the Mac too.

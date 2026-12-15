@@ -467,6 +467,33 @@ final class LiveTranscriber {
     }
 }
 
+// MARK: - Live topics (written by topics.py)
+
+/// Reads the "current topic + key themes" summary that topics.py keeps in topics.json.
+final class TopicsFeed {
+    let url: URL
+    private var mtime: Date?
+    private(set) var topic = ""
+    private(set) var themes: [String] = []
+    private(set) var status = "topics: starting…"
+    private(set) var updated: Date?
+
+    init(url: URL) { self.url = url }
+
+    /// Cheap enough to call every frame: only re-reads the file when it changes.
+    func refresh() {
+        guard let m = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
+              m != mtime else { return }
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        mtime = m
+        topic = obj["current_topic"] as? String ?? ""
+        themes = obj["themes"] as? [String] ?? []
+        status = obj["status"] as? String ?? ""
+        if let t = obj["updated"] as? Double, t > 0 { updated = Date(timeIntervalSince1970: t) }
+    }
+}
+
 // MARK: - Meeting app mute state (Accessibility)
 
 /// Reads whether you're muted in Zoom, Teams or Google Meet (in a browser) by looking for
@@ -694,6 +721,8 @@ final class UI {
     // "You're talking while muted" detector.
     private var talkScore = 0
     private var talkWarnUntil = Date.distantPast
+    // Live topics panel (t to show / hide).
+    private var showTopics = true
 
     func run() {
         start = Date()
@@ -953,6 +982,7 @@ final class UI {
         case .char("b"): startBookmark()
         case .char("x"): toggleMute()
         case .char("s") where !micOnly: toggleSync()
+        case .char("t") where topics != nil: showTopics.toggle()
         default: break
         }
     }
@@ -1008,8 +1038,9 @@ final class UI {
         let dim = { (s: String) in "\u{1B}[90m\(s)\u{1B}[0m" }
 
         let micInfo = micOnly ? "\(micName) · notes (mic only)" : "\(micName) · \(syncLabel)"
-        let keysHelp = micOnly ? "m mic · x mute · b bookmark · q stop"
+        var keysHelp = micOnly ? "m mic · x mute · b bookmark · q stop"
                                : "m mic · x mute · s sync · o output · b bookmark · q stop"
+        if topics != nil { keysHelp = keysHelp.replacingOccurrences(of: "b bookmark", with: "b bookmark · t topics") }
         var rows: [String] = micOnly ? [] : [
             line("OUT", sys, width),
             dim("     ↳ " + fit("\(outName) · all system audio is recorded", cols - 8)),
@@ -1051,6 +1082,30 @@ final class UI {
                 rows.append(i == p.index ? "  \u{1B}[7m \(text) \u{1B}[0m\(mark)" : "   \(text) \(mark)")
             }
         } else if let live {
+            if let topics, showTopics {
+                topics.refresh()
+                rows.append("")
+                if topics.topic.isEmpty && topics.themes.isEmpty {
+                    rows.append(" " + dim(fit(topics.status.isEmpty ? "topics: listening…" : topics.status, cols - 2)))
+                } else {
+                    let age = topics.updated.map { " · \(Int(Date().timeIntervalSince($0)))s ago" } ?? ""
+                    let label = " \u{1B}[1;33mNow\u{1B}[0m    "
+                    rows.append(label + "\u{1B}[1m\(fit(topics.topic.isEmpty ? "—" : topics.topic, max(10, cols - 9 - age.count)))\u{1B}[0m" + dim(age))
+                    // Themes as "·"-separated chips, wrapped onto at most two lines.
+                    let room = max(10, cols - 9)
+                    var themeLines: [String] = []
+                    for t in topics.themes {
+                        let t = fit(t, room)
+                        if let last = themeLines.last, last.count + 5 + t.count <= room { themeLines[themeLines.count - 1] += "  ·  " + t }
+                        else { themeLines.append(t) }
+                    }
+                    for (i, l) in themeLines.prefix(2).enumerated() {
+                        rows.append((i == 0 ? " \u{1B}[1;33mThemes\u{1B}[0m " : "        ") + "\u{1B}[33m\(l)\u{1B}[0m")
+                    }
+                    // Errors after a successful update (e.g. SSO expired) stay visible but quiet.
+                    if !topics.status.isEmpty { rows.append(" " + dim(fit(topics.status, cols - 2))) }
+                }
+            }
             rows.append(" " + dim(fit(live.status.isEmpty ? "Live subtitles" : live.status, cols - 2)))
             // Fill the rest of the screen with the most recent subtitles, word-wrapped.
             let room = max(0, height - rows.count)
@@ -1104,12 +1159,17 @@ if let i = args.firstIndex(of: "--live"), i + 1 < args.count {
     liveURL = URL(string: args[i + 1])
     args.removeSubrange(i...(i + 1))
 }
+var topicsPath: String? = nil
+if let i = args.firstIndex(of: "--topics"), i + 1 < args.count {
+    topicsPath = args[i + 1]
+    args.removeSubrange(i...(i + 1))
+}
 if let i = args.firstIndex(of: "--live-worker"), i + 2 < args.count {
     liveWorker = (args[i + 1], args[i + 2])
     args.removeSubrange(i...(i + 2))
 }
 guard let outPath = args.first(where: { !$0.hasPrefix("--") }) else {
-    fputs("usage: meeting-capture [--mic-only] [--muted] [--no-mute-sync] [--live <whisper-server url> | --live-worker <parakeet-worker> <model>] <output-dir>\n", stderr)
+    fputs("usage: meeting-capture [--mic-only] [--muted] [--no-mute-sync] [--live <whisper-server url> | --live-worker <parakeet-worker> <model>] [--topics <topics.json>] <output-dir>\n", stderr)
     exit(2)
 }
 
@@ -1128,6 +1188,7 @@ if let liveBackend {
     FileManager.default.createFile(atPath: log.path, contents: nil)
     live = LiveTranscriber(backend: liveBackend, logURL: log)
 }
+let topics: TopicsFeed? = (live != nil ? topicsPath : nil).map { TopicsFeed(url: URL(fileURLWithPath: $0)) }
 let ui = UI()
 ui.preferredMic = initialMic
 recorder.micMuted = startMuted
