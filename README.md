@@ -26,15 +26,18 @@ No virtual audio drivers (BlackHole etc.), no per-call setup, no cloud.
 ## Features
 
 - **System audio + mic** via ScreenCaptureKit — works with headphones, any output device, any app
-- **Live TUI**: scrolling level meters for both sides, active devices, silence warnings
+- **Live TUI**: scrolling level meters for both sides, active devices, silence warnings; the meters
+  stay pinned at the top however much is below them (rows are cut to the terminal width, never wrapped)
 - **Switch mic / output mid-call** (`m` / `o`), **mute** your mic (`x`), drop **bookmarks** with notes (`b`)
 - **Mute follows your call**: muting in Zoom, Teams or Google Meet mutes your track too, and a
   chime + banner warns you if you start talking while muted
-- **Live subtitles** (`-l`) with Parakeet running locally (~0.2 s per chunk)
+- **Live subtitles** (`-l`) with Parakeet running locally (~0.2 s per chunk); scroll back and
+  search the whole meeting like in `less` (↑/↓, PgUp/PgDn, `/`, `n`/`N`)
 - **Live topics** (`-T`): the current topic and the meeting's key themes, updated from the subtitles
-- **Ask Claude** (`-a`): press `a` during the meeting and ask about it ("what did they say about the budget?", "action items so far?")
   every ~20 s by Claude Haiku or Sonnet (on Amazon Bedrock with your AWS login, or with an Anthropic
   API key) or a local model
+- **Ask Claude** (`-a`): press `a` during the meeting and ask about it ("what did they say about
+  the budget?", "action items so far?"); Claude Sonnet 5.5 answers from the subtitles so far
 - **Transcripts** (`-t`) with `You` / `Them` labels from the separate tracks, echo removal,
   bookmarks inline, filler words (um, uh) removed, and custom spelling fixes
 - **Notes mode** (`-n`): dictate to your Mac — mic only, transcribed, no speaker labels

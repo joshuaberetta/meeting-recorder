@@ -797,7 +797,7 @@ final class UI {
         var raw = savedTermios
         raw.c_lflag &= ~tcflag_t(ICANON | ECHO)
         tcsetattr(STDIN_FILENO, TCSANOW, &raw)
-        fputs("\u{1B}[?1049h\u{1B}[?25l", stderr)  // alternate screen, hide cursor
+        fputs("\u{1B}[?1049h\u{1B}[?25l\u{1B}[?7l", stderr)  // alternate screen, hide cursor, no autowrap
 
         let k = DispatchSource.makeReadSource(fileDescriptor: STDIN_FILENO, queue: .main)
         k.setEventHandler { [weak self] in
@@ -822,7 +822,7 @@ final class UI {
         keys?.cancel(); keys = nil
         picker = nil
         tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios)
-        fputs("\u{1B}[?25h\u{1B}[?1049l", stderr)  // show cursor, leave alternate screen
+        fputs("\u{1B}[?7h\u{1B}[?25h\u{1B}[?1049l", stderr)  // autowrap, show cursor, leave alternate screen
         fputs("Recorded \(clock()) · mic: \(micName)\(micOnly ? "" : " · output: \(outName)")\n", stderr)
     }
 
@@ -1200,6 +1200,30 @@ final class UI {
         return out.filter { !$0.isEmpty }
     }
 
+    /// Columns a character takes in the terminal: 2 for emoji and East Asian wide characters.
+    private static func cellWidth(_ c: Character) -> Int {
+        guard let u = c.unicodeScalars.first else { return 0 }
+        if c.unicodeScalars.contains(where: { $0.value == 0xFE0F }) || u.properties.isEmojiPresentation { return 2 }
+        switch u.value {
+        case 0x1100...0x115F, 0x2E80...0xA4CF, 0xAC00...0xD7A3, 0xF900...0xFAFF, 0xFE30...0xFE4F,
+             0xFF00...0xFF60, 0xFFE0...0xFFE6, 0x1F300...0x1FAFF, 0x20000...0x3FFFD: return 2
+        default: return u.properties.generalCategory == .nonspacingMark ? 0 : 1
+        }
+    }
+
+    /// Cut a row with ANSI colour codes to `width` visible columns.
+    private func clip(_ s: String, _ width: Int) -> String {
+        var out = "", used = 0, inEsc = false
+        for c in s {
+            if inEsc { out.append(c); if c.isLetter { inEsc = false }; continue }
+            if c == "\u{1B}" { inEsc = true; out.append(c); continue }
+            let w = Self.cellWidth(c)
+            if used + w > width { return out + "\u{1B}[0m" }
+            used += w; out.append(c)
+        }
+        return out
+    }
+
     private func fit(_ s: String, _ n: Int) -> String {
         s.count <= n ? s : String(s.prefix(max(0, n - 1))) + "…"
     }
@@ -1243,8 +1267,17 @@ final class UI {
             recorder.micMuted
                 ? "     \u{1B}[41;97m MUTED \u{1B}[0m " + dim(fit("\(micInfo) · x to unmute", cols - 14))
                 : dim("     ↳ " + fit(micInfo, cols - 8)),
-            " \u{1B}[31m●\u{1B}[0m REC \(clock())   " + dim(keysHelp),
         ]
+        // Key help wraps at "·" onto indented lines instead of running off the edge.
+        let recLead = " \u{1B}[31m●\u{1B}[0m REC \(clock())   ", leadWidth = 18
+        var keyLines: [String] = []
+        for k in keysHelp.components(separatedBy: " · ") {
+            if let last = keyLines.last, leadWidth + last.count + 3 + k.count <= cols { keyLines[keyLines.count - 1] += " · " + k }
+            else { keyLines.append(k) }
+        }
+        for (i, l) in keyLines.enumerated() {
+            rows.append((i == 0 ? recLead : String(repeating: " ", count: leadWidth)) + dim(l))
+        }
         if Date() < talkWarnUntil {
             var where_ = "press x to unmute the recording"
             if syncEnabled, case .found(let st) = meeting, st.muted { where_ = "unmute in \(st.app) (the recorder follows)" }
@@ -1349,7 +1382,9 @@ final class UI {
         }
 
         // Redraw from the top-left every frame; never print more rows than fit.
-        let frame = rows.prefix(height).map { $0 + "\u{1B}[K" }.joined(separator: "\r\n")
+        // Every row is clipped to the terminal width, so none can wrap onto a second line and push
+        // the meters off the top (autowrap is off too, as a backstop).
+        let frame = rows.prefix(height).map { clip($0, cols) + "\u{1B}[K" }.joined(separator: "\r\n")
         fputs("\u{1B}[H" + frame + "\u{1B}[J", stderr)
     }
 
