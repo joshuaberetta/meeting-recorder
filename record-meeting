@@ -87,7 +87,9 @@ DIARIZE_HOME="$HOME/.local/share/meeting-recorder"
 DIARIZE_PY="$DIARIZE_HOME/venv/bin/python"
 SEG_MODEL="$DIARIZE_HOME/models/sherpa-onnx-pyannote-segmentation-3-0/model.onnx"
 EMB_MODEL="$DIARIZE_HOME/models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
-FF=(ffmpeg -hide_banner -loglevel error -y)
+# -nostdin: ffmpeg otherwise reads keys from the terminal, and a stray "q" (the recorder's stop
+# key) ends the encode early with exit status 0, so a truncated file would pass as finished.
+FF=(ffmpeg -nostdin -hide_banner -loglevel error -y)
 AAC=(-c:a aac -b:a 128k)
 # Mic cleanup: cut rumble below 80 Hz, then FFT noise reduction tuned to the measured noise
 # floor. Set MEETING_DENOISE_MODEL=/path/to/model.rnnn to use RNNoise (arnndn) instead.
@@ -99,7 +101,7 @@ mic_denoise_filter() {
   fi
   # Noise floor = 10th percentile of half-second RMS levels (digital silence/mute excluded).
   local floor
-  floor="$(ffmpeg -hide_banner -i "$1" -af "asetnsamples=24000,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level" \
+  floor="$(ffmpeg -nostdin -hide_banner -i "$1" -af "asetnsamples=24000,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level" \
     -f null - 2>&1 | grep -o 'RMS_level=-[0-9.]*' | cut -d= -f2 | awk '$1 > -100' | sort -n \
     | awk '{a[NR]=$1} END{if (NR) {i=int(NR*0.1); if (i<1) i=1; printf "%d", a[i]}}')"
   [[ -n "$floor" ]] || return 0
@@ -228,6 +230,7 @@ finalize() {
   sys_ms=0; mic_ms=0
   [[ -f "$S/offsets" ]] && source "$S/offsets"
   local SYS="$S/system.caf" MIC="$S/mic.caf"
+  [[ -f "$SYS" || -f "$MIC" ]] && echo "Saving $(basename "$BASE")... (this takes a minute; Ctrl-C aborts)" >&2
   MIC_FX=""
   if (( DENOISE )) && [[ -f "$MIC" ]]; then
     local f; f="$(mic_denoise_filter "$MIC")"
@@ -411,10 +414,17 @@ main() {
   # Ctrl-C should stop the helper (which finalizes files), not kill this script.
   trap ':' INT
   "$BIN" ${CAPTURE_ARGS[@]+"${CAPTURE_ARGS[@]}"} "$S" || true
-  trap - INT
   cleanup; SERVER_PID="" TOPICS_PID="" LLM_PID=""
 
+  # A Ctrl-C now still stops the running ffmpeg/ASR step; just remember it to say so.
+  local interrupted=0
+  trap 'interrupted=1' INT
   if ! finalize "$S"; then
+    if (( interrupted )); then
+      echo "Saving was interrupted. Raw audio is safe in: $S" >&2
+      echo "To finish it, run: record-meeting --recover" >&2
+      exit 130
+    fi
     echo "Something failed after recording. Raw audio is safe in: $S" >&2
     echo "Fix the issue and run: record-meeting --recover" >&2
     exit 1
