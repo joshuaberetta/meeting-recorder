@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Record system audio (what you hear) + mic (what you say) into one .m4a.
-# Usage: record-meeting [-n] [-k] [-t] [-l] [-T] [-a] [-m] [-M] [-N] [-S | -s N] [name]
+# Usage: record-meeting [-n | -p] [-k] [-t] [-l] [-T] [-a] [-m] [-M] [-N] [-S | -s N] [name]
 #   -n    notes mode: mic only, transcribed, no speaker labels, saved to ~/Recordings/Notes
+#   -p    in-person meeting: one mic in the room, transcribed with Speaker 1, Speaker 2, ...
+#         (needs --setup-diarization; -s N if you know how many people). No system audio
 #   -k    also keep separate tracks (<name>.system.m4a / <name>.mic.m4a)
 #   -t    transcribe after recording (<name>.txt, You/Them labels)
 #   -l    live subtitles while recording; log kept as <name>.live.txt
@@ -12,7 +14,8 @@
 #   -m    start with the mic muted (toggle with x)
 #   -M    don't sync the recorder's mute with Zoom / Teams / Meet
 #   -N    no noise reduction on the mic track (on by default)
-#   -S    with -t: split remote speakers into Them 1, Them 2, ... (slow: ~1 min per min of audio)
+#   -S    with -t: split remote speakers into Them 1, Them 2, ... (slow: ~1 min per min of audio);
+#         with -l: live subtitles label them too (per chunk, rougher than the final transcript)
 #   -s N  same as -S but with a known number of remote speakers (more accurate)
 #        record-meeting --recover              finish interrupted recordings
 #        record-meeting --setup-diarization    install the optional speaker-separation add-on
@@ -50,9 +53,11 @@ Usage: $me [options] [name]
   $me -t standup      …then transcribe it (You / Them)
   $me -lt standup     live subtitles + transcript
   $me -n              personal notes: mic only, transcribed, saved to ~/Recordings/Notes
+  $me -pl offsite     in-person meeting: room mic, live subtitles, Speaker 1 / 2 / ... labels
 
 Options:
   -n    notes mode (mic only, always transcribed, no speaker labels)
+  -p    in-person meeting (room mic, transcribed, Speaker 1 / 2 / ... labels; -s N if known)
   -t    transcribe after recording
   -l    live subtitles while recording
   -T    live topics + key themes from the subtitles (Claude via AWS; TOPICS_ENGINE=anthropic|local)
@@ -198,10 +203,13 @@ transcribe() {
     [[ -f "$src" ]] || continue
     local fx=""
     [[ $side == mic ]] && { off=$mic_ms; label=You; fx="$MIC_FX"; }
+    (( INPERSON )) && label="the room"
     step "transcribing $label ($side audio)"
     "${FF[@]}" -i "$src" -af "adelay=${off}:all=1${fx}" -ar 16000 -ac 1 -c:a pcm_s16le "$S/$side.wav" || return 1
     if asr "$S/$side.wav" "$S/$side"; then
-      [[ $side == mic ]] && csv_args+=(--you "$S/mic.csv") || csv_args+=(--them "$S/system.csv")
+      if (( INPERSON )); then csv_args+=(--them "$S/mic.csv" --them-label Speaker)
+      elif [[ $side == mic ]]; then csv_args+=(--you "$S/mic.csv")
+      else csv_args+=(--them "$S/system.csv"); fi
       ok=1
     else
       echo "  $ENGINE failed for $side:" >&2; tail -5 "$S/$side.log" >&2
@@ -209,20 +217,23 @@ transcribe() {
     fi
   done
   (( ok )) || return 1
+  local dside=system; (( INPERSON )) && dside=mic
   if (( DIARIZE )) && [[ ! -x "$DIARIZE_PY" ]]; then
     echo "  speaker separation not installed: record-meeting --setup-diarization" >&2
-  elif (( DIARIZE )) && [[ -f "$SEG_MODEL" && -f "$EMB_MODEL" && -f "$S/system.wav" ]]; then
-    step "separating remote speakers"
-    if "$DIARIZE_PY" "$DIR/diarize.py" "$S/system.wav" "$SEG_MODEL" "$EMB_MODEL" "$S/speakers.csv" \
+  elif (( DIARIZE )) && [[ -f "$SEG_MODEL" && -f "$EMB_MODEL" && -f "$S/$dside.wav" ]]; then
+    step "separating $( (( INPERSON )) && echo speakers || echo remote speakers)"
+    if "$DIARIZE_PY" "$DIR/diarize.py" "$S/$dside.wav" "$SEG_MODEL" "$EMB_MODEL" "$S/speakers.csv" \
          "${SPEAKERS:-}" 2>"$S/diarize.log"; then
       csv_args+=(--speakers "$S/speakers.csv")
     else
-      echo "  speaker separation failed (transcript will just say Them):" >&2; tail -3 "$S/diarize.log" >&2
+      echo "  speaker separation failed (no per-speaker labels):" >&2; tail -3 "$S/diarize.log" >&2
     fi
   fi
   local extra=()
   [[ "${KEEP_FILLERS:-0}" == 1 ]] && extra+=(--keep-fillers)
   (( NOTES )) && extra+=(--no-labels)
+  # In person without a speaker split, "Speaker:" on every line says nothing.
+  (( INPERSON )) && [[ ! -f "$S/speakers.csv" ]] && extra+=(--no-labels)
   python3 "$DIR/transcript.py" --out "$BASE.txt" ${csv_args[@]+"${csv_args[@]}"} --bookmarks "$S/bookmarks.tsv" \
     --vocab "$VOCAB_FILE" ${extra[@]+"${extra[@]}"}
   saved transcript "$BASE.txt"
@@ -234,7 +245,7 @@ step() { printf '  \033[90m… %s\033[0m\n' "$1" >&2; }
 
 # Encode (and optionally transcribe) a session dir; delete raw audio only if everything worked.
 finalize() {
-  local S="$1" BASE KEEP=0 TRANSCRIBE=0 SPEAKERS="" DENOISE=1 DIARIZE=0 NOTES=0
+  local S="$1" BASE KEEP=0 TRANSCRIBE=0 SPEAKERS="" DENOISE=1 DIARIZE=0 NOTES=0 INPERSON=0
   # shellcheck disable=SC1091
   source "$S/session.env"
   sys_ms=0; mic_ms=0
@@ -259,7 +270,7 @@ finalize() {
     fi
   elif [[ -f "$SYS" || -f "$MIC" ]]; then
     local ONLY="$SYS" fx=""; [[ -f "$MIC" ]] && { ONLY="$MIC"; fx="${MIC_FX#,}"; }
-    (( NOTES )) || echo "Warning: only one track was captured ($(basename "$ONLY"))." >&2
+    (( NOTES || INPERSON )) || echo "Warning: only one track was captured ($(basename "$ONLY"))." >&2
     "${FF[@]}" -i "$ONLY" ${fx:+-af "$fx"} "${AAC[@]}" "$BASE.m4a" || return 1
   else
     echo "Nothing was recorded." >&2
@@ -358,10 +369,11 @@ main() {
     --help) usage; exit ;;
   esac
 
-  KEEP=0 TRANSCRIBE=0 LIVE=0 TOPICS=0 ASK=0 SPEAKERS="" DENOISE=1 MUTED=0 DIARIZE=0 MUTESYNC=1 NOTES=0
-  while getopts "nktlTamMNSs:h" opt; do
+  KEEP=0 TRANSCRIBE=0 LIVE=0 TOPICS=0 ASK=0 SPEAKERS="" DENOISE=1 MUTED=0 DIARIZE=0 MUTESYNC=1 NOTES=0 INPERSON=0
+  while getopts "npktlTamMNSs:h" opt; do
     case $opt in
       n) NOTES=1 ;;
+      p) INPERSON=1 ;;
       k) KEEP=1 ;;
       t) TRANSCRIBE=1 ;;
       l) LIVE=1 ;;
@@ -379,7 +391,11 @@ main() {
   shift $((OPTIND - 1))
   if (( NOTES )); then
     # Notes are for transcribing yourself: always transcribe, no system audio, no call to sync with.
-    TRANSCRIBE=1 MUTESYNC=0 DIARIZE=0 SPEAKERS="" KEEP=0
+    TRANSCRIBE=1 MUTESYNC=0 DIARIZE=0 SPEAKERS="" KEEP=0 INPERSON=0
+  elif (( INPERSON )); then
+    # One mic, everyone in the room: transcribe and tell the voices apart; no call to sync with.
+    TRANSCRIBE=1 MUTESYNC=0 DIARIZE=1 KEEP=0
+    [[ -x "$DIARIZE_PY" ]] || echo "Note: speaker separation isn't installed (record-meeting --setup-diarization); the transcript won't say who spoke." >&2
   fi
   NAME="${1:-$( (( NOTES )) && echo notes || echo meeting)}"
   NAME="${NAME// /-}"
@@ -413,7 +429,7 @@ main() {
   echo $$ > "$S/pid"
   {
     printf 'BASE=%q\n' "$BASE"
-    printf 'KEEP=%q\nTRANSCRIBE=%q\nSPEAKERS=%q\nDENOISE=%q\nDIARIZE=%q\nNOTES=%q\n' "$KEEP" "$TRANSCRIBE" "$SPEAKERS" "$DENOISE" "$DIARIZE" "$NOTES"
+    printf 'KEEP=%q\nTRANSCRIBE=%q\nSPEAKERS=%q\nDENOISE=%q\nDIARIZE=%q\nNOTES=%q\nINPERSON=%q\n' "$KEEP" "$TRANSCRIBE" "$SPEAKERS" "$DENOISE" "$DIARIZE" "$NOTES" "$INPERSON"
   } > "$S/session.env"
 
   SERVER_PID="" TOPICS_PID="" LLM_PID="" ASK_PID=""
@@ -425,6 +441,10 @@ main() {
 
   CAPTURE_ARGS=()
   (( NOTES )) && CAPTURE_ARGS+=(--mic-only)
+  (( INPERSON )) && CAPTURE_ARGS+=(--in-person)
+  if (( LIVE && DIARIZE )) && [[ -x "$DIARIZE_PY" && -f "$EMB_MODEL" ]]; then
+    CAPTURE_ARGS+=(--live-speakers "$DIARIZE_PY" "$DIR/live_speakers.py" "$EMB_MODEL" "${SPEAKERS:-0}")
+  fi
   (( MUTED )) && CAPTURE_ARGS+=(--muted)
   (( MUTESYNC )) || CAPTURE_ARGS+=(--no-mute-sync)
   if (( LIVE )) && [[ "$LIVE_ENGINE" == parakeet ]] && build_worker; then

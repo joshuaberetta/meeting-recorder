@@ -372,6 +372,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
 /// Cuts one source into speech chunks (16 kHz mono) at pauses and posts them to whisper-server.
 final class Chunker {
     let speaker: String
+    let source: SCStreamOutputType
     private let owner: LiveTranscriber
     private let outFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
     private var converter: AVAudioConverter?
@@ -379,7 +380,9 @@ final class Chunker {
     private var voiced = 0.0, silentRun = 0.0
     private var chunkStart = Date()
 
-    init(speaker: String, owner: LiveTranscriber) { self.speaker = speaker; self.owner = owner }
+    init(speaker: String, source: SCStreamOutputType, owner: LiveTranscriber) {
+        self.speaker = speaker; self.source = source; self.owner = owner
+    }
 
     func feed(_ buf: AVAudioPCMBuffer) {
         if converter == nil || converter!.inputFormat != buf.format {
@@ -410,12 +413,69 @@ final class Chunker {
         if voiced == 0 && total > 1 {          // pure silence: discard
             reset()
         } else if (total >= 1.5 && silentRun >= 0.5) || total >= 12 {
-            if voiced >= 0.3 { owner.submit(samples, speaker: speaker, at: chunkStart) }
+            if voiced >= 0.3 { owner.submit(samples, speaker: speaker, source: source, at: chunkStart) }
             reset()
         }
     }
 
     private func reset() { samples.removeAll(keepingCapacity: true); voiced = 0; silentRun = 0 }
+}
+
+/// live_speakers.py in the diarization venv: one speaker number per speech chunk.
+/// Used only on LiveTranscriber's serial `http` queue.
+final class SpeakerWorker {
+    private let exe: String, args: [String]
+    private var proc: Process?
+    private var toWorker: FileHandle?
+    private var fromWorker: FileHandle?
+    private var readBuf = Data()
+
+    init(python: String, script: String, model: String, count: Int) {
+        exe = python
+        args = [script, model] + (count > 0 ? [String(count)] : [])
+    }
+
+    /// Start the worker; returns an error description on failure.
+    func start() -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = args
+        let inPipe = Pipe(), outPipe = Pipe()
+        p.standardInput = inPipe
+        p.standardOutput = outPipe
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return error.localizedDescription }
+        proc = p
+        toWorker = inPipe.fileHandleForWriting
+        fromWorker = outPipe.fileHandleForReading
+        guard readLine() == "ready" else { proc = nil; return "speaker model failed to load" }
+        return nil
+    }
+
+    /// Speaker number (1, 2, …), 0 if the chunk was too short, nil if the worker isn't running.
+    func identify(_ samples: [Float]) -> Int? {
+        guard proc?.isRunning == true, let h = toWorker else { return nil }
+        var n = UInt32(samples.count).littleEndian
+        var data = Data(bytes: &n, count: 4)
+        samples.withUnsafeBufferPointer { data.append(UnsafeBufferPointer(start: $0.baseAddress.map { UnsafeRawPointer($0).assumingMemoryBound(to: UInt8.self) }, count: $0.count * 4)) }
+        do { try h.write(contentsOf: data) } catch { proc = nil; return nil }
+        guard let line = readLine() else { proc = nil; return nil }
+        return Int(line.trimmingCharacters(in: .whitespaces))
+    }
+
+    private func readLine() -> String? {
+        guard let h = fromWorker else { return nil }
+        while true {
+            if let nl = readBuf.firstIndex(of: 10) {
+                let line = String(decoding: readBuf[readBuf.startIndex..<nl], as: UTF8.self)
+                readBuf.removeSubrange(readBuf.startIndex...nl)
+                return line
+            }
+            let chunk = h.availableData
+            if chunk.isEmpty { return nil }
+            readBuf.append(chunk)
+        }
+    }
 }
 
 final class LiveTranscriber {
@@ -437,21 +497,29 @@ final class LiveTranscriber {
     private(set) var lines: [(speaker: String, text: String)] = []
     private(set) var status = "subtitles: waiting for speech…"
 
-    init(backend: Backend, logURL: URL) {
+    /// Live speaker labels for one source (Them 1, Them 2 … or Speaker 1, Speaker 2 … in person).
+    private let speakers: SpeakerWorker?
+    private let speakerSource: SCStreamOutputType
+    private var lastSpeaker: String?            // touched on `http` only
+
+    init(backend: Backend, logURL: URL, speakers: SpeakerWorker? = nil) {
         self.backend = backend
         self.logURL = logURL
-        chunkers[.audio] = Chunker(speaker: "Them", owner: self)
-        chunkers[.microphone] = Chunker(speaker: "You", owner: self)
+        self.speakers = speakers
+        speakerSource = inPerson ? .microphone : .audio
+        chunkers[.audio] = Chunker(speaker: "Them", source: .audio, owner: self)
+        chunkers[.microphone] = Chunker(speaker: inPerson ? "Room" : "You", source: .microphone, owner: self)
         if case .worker(let exe, let model) = backend {
             status = "subtitles: loading Parakeet…"
             http.async { self.startWorker(exe, model) }
         }
+        if let speakers { http.async { if let e = speakers.start() { self.setStatus("speaker labels off: \(e)") } } }
     }
 
     /// Called on the capture queue.
     func feed(_ buf: AVAudioPCMBuffer, from type: SCStreamOutputType) { chunkers[type]?.feed(buf) }
 
-    func submit(_ samples: [Float], speaker: String, at time: Date) {
+    func submit(_ samples: [Float], speaker: String, source: SCStreamOutputType, at time: Date) {
         DispatchQueue.main.async {
             if self.pending >= 4 { self.status = "subtitles: lagging, skipped a chunk"; return }
             self.pending += 1
@@ -461,7 +529,17 @@ final class LiveTranscriber {
                 case .http(let url): (text, failure) = self.postHTTP(Self.wav(samples), to: url)
                 case .worker: (text, failure) = self.askWorker(samples)
                 }
-                self.deliver(text, failure, speaker: speaker, at: time)
+                var who = speaker
+                if source == self.speakerSource, let sp = self.speakers, let text, Self.isSpeech(text) {
+                    // Voice match per chunk; 0 = too short to tell, keep the previous label.
+                    let label: String? = switch sp.identify(samples) {
+                    case .some(0): self.lastSpeaker
+                    case .some(let n): "\(inPerson ? "Speaker" : "Them") \(n)"
+                    case .none: nil
+                    }
+                    if let label { who = label; self.lastSpeaker = label }
+                }
+                self.deliver(text, failure, speaker: who, at: time)
             }
         }
     }
@@ -594,6 +672,7 @@ final class TopicsFeed {
     private var mtime: Date?
     private(set) var topic = ""
     private(set) var themes: [String] = []
+    private(set) var decisions: [String] = []
     private(set) var status = "topics: starting…"
     private(set) var updated: Date?
 
@@ -608,6 +687,7 @@ final class TopicsFeed {
         mtime = m
         topic = obj["current_topic"] as? String ?? ""
         themes = obj["themes"] as? [String] ?? []
+        decisions = obj["decisions"] as? [String] ?? []
         status = obj["status"] as? String ?? ""
         if let t = obj["updated"] as? Double, t > 0 { updated = Date(timeIntervalSince1970: t) }
     }
@@ -1372,7 +1452,8 @@ final class UI {
         let width = max(10, cols - 16)
         let dim = { (s: String) in "\u{1B}[90m\(s)\u{1B}[0m" }
 
-        let micInfo = micOnly ? "\(micName) · notes (mic only)" : "\(micName) · \(syncLabel)"
+        let micInfo = inPerson ? "\(micName) · in person (room mic)"
+                    : micOnly ? "\(micName) · notes (mic only)" : "\(micName) · \(syncLabel)"
         var keysHelp = micOnly ? "m mic · x mute · b bookmark · r restart capture · q stop"
                                : "m mic · x mute · s sync · o output · b bookmark · r restart capture · q stop"
         if topics != nil { keysHelp = keysHelp.replacingOccurrences(of: "b bookmark", with: "b bookmark · t topics") }
@@ -1436,6 +1517,13 @@ final class UI {
                     let age = topics.updated.map { " · \(Int(Date().timeIntervalSince($0)))s ago" } ?? ""
                     let label = " \u{1B}[1;33mNow\u{1B}[0m    "
                     rows.append(label + "\u{1B}[1m\(fit(topics.topic.isEmpty ? "—" : topics.topic, max(10, cols - 9 - age.count)))\u{1B}[0m" + dim(age))
+                    // Decisions so far, newest last; the latest three, one per line.
+                    let shown = topics.decisions.suffix(3)
+                    for (i, d) in shown.enumerated() {
+                        let more = i == 0 && topics.decisions.count > shown.count ? dim(" (+\(topics.decisions.count - shown.count) earlier)") : ""
+                        rows.append((i == 0 ? " \u{1B}[1;32mDecided\u{1B}[0m " : "         ")
+                                    + "\u{1B}[32m✓ \(fit(d, max(10, cols - 13 - (more.isEmpty ? 0 : 14))))\u{1B}[0m" + more)
+                    }
                     // Themes as "·"-separated chips, wrapped onto at most two lines.
                     let room = max(10, cols - 9)
                     var themeLines: [String] = []
@@ -1494,7 +1582,7 @@ final class UI {
             // The rest of the screen: the newest subtitles, or the scrolled-to part.
             let top = subTop ?? subMaxTop
             for r in wrapped[top..<min(wrapped.count, top + subRoom)] {
-                let color = live.lines[r.entry].speaker == "You" ? "36" : "35"
+                let color = Self.speakerColor(live.lines[r.entry].speaker)
                 let mark = r.entry == matchEntry ? "\u{1B}[33m▌\u{1B}[\(color)m" : " "
                 rows.append("\u{1B}[\(color)m\(mark)\(highlight(r.text, query))\u{1B}[0m")
             }
@@ -1505,6 +1593,13 @@ final class UI {
         // the meters off the top (autowrap is off too, as a backstop).
         let frame = rows.prefix(height).map { clip($0, cols) + "\u{1B}[K" }.joined(separator: "\r\n")
         fputs("\u{1B}[H" + frame + "\u{1B}[J", stderr)
+    }
+
+    /// You = cyan; Them / Room = magenta; numbered speakers cycle through distinct colours.
+    private static func speakerColor(_ who: String) -> String {
+        if who == "You" { return "36" }
+        guard let n = Int(who.split(separator: " ").last ?? "") else { return "35" }
+        return ["35", "33", "32", "34", "91", "96", "95", "93"][(max(n, 1) - 1) % 8]
     }
 
     private func db(_ p: Float) -> Float { p > 0 ? 20 * log10(p) : -120 }
@@ -1534,9 +1629,15 @@ if args.first == "--probe-mute" {   // debugging aid: print what the mute watche
 }
 var liveURL: URL? = nil
 let startMuted = args.contains("--muted")
-let micOnly = args.contains("--mic-only")
+let inPerson = args.contains("--in-person")   // one room mic, several people: no You / Them
+let micOnly = inPerson || args.contains("--mic-only")
 let noMuteSync = micOnly || args.contains("--no-mute-sync")
-args.removeAll { $0 == "--no-mute-sync" || $0 == "--mic-only" }
+args.removeAll { $0 == "--no-mute-sync" || $0 == "--mic-only" || $0 == "--in-person" }
+var speakerWorker: SpeakerWorker? = nil
+if let i = args.firstIndex(of: "--live-speakers"), i + 4 < args.count {
+    speakerWorker = SpeakerWorker(python: args[i + 1], script: args[i + 2], model: args[i + 3], count: Int(args[i + 4]) ?? 0)
+    args.removeSubrange(i...(i + 4))
+}
 args.removeAll { $0 == "--muted" }
 var liveWorker: (String, String)? = nil
 if let i = args.firstIndex(of: "--live"), i + 1 < args.count {
@@ -1555,7 +1656,7 @@ if let i = args.firstIndex(of: "--live-worker"), i + 2 < args.count {
     args.removeSubrange(i...(i + 2))
 }
 guard let outPath = args.first(where: { !$0.hasPrefix("--") }) else {
-    fputs("usage: meeting-capture [--mic-only] [--muted] [--no-mute-sync] [--live <whisper-server url> | --live-worker <parakeet-worker> <model>] [--topics <topics.json>] [--ask] <output-dir>\n", stderr)
+    fputs("usage: meeting-capture [--mic-only] [--muted] [--no-mute-sync] [--live <whisper-server url> | --live-worker <parakeet-worker> <model>] [--topics <topics.json>] [--ask] [--in-person] [--live-speakers <python> <live_speakers.py> <embedding.onnx> <n|0>] <output-dir>\n", stderr)
     exit(2)
 }
 
@@ -1572,7 +1673,7 @@ let liveBackend: LiveTranscriber.Backend? =
 if let liveBackend {
     let log = URL(fileURLWithPath: outPath).appendingPathComponent("live.txt")
     FileManager.default.createFile(atPath: log.path, contents: nil)
-    live = LiveTranscriber(backend: liveBackend, logURL: log)
+    live = LiveTranscriber(backend: liveBackend, logURL: log, speakers: speakerWorker)
 }
 let topics: TopicsFeed? = (live != nil ? topicsPath : nil).map { TopicsFeed(url: URL(fileURLWithPath: $0)) }
 let ask: AskFeed? = live != nil && askEnabled ? AskFeed(dir: URL(fileURLWithPath: outPath)) : nil

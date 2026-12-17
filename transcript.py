@@ -4,6 +4,7 @@
 - "You" = mic track, "Them" = system audio track
 - drops "You" lines that are just the meeting audio leaking into the mic (echo)
 - optionally splits "Them" into Them 1, Them 2, ... using a speaker CSV from diarize.py
+  (in person: the room mic is passed as --them with --them-label Speaker -> Speaker 1, 2, ...)
 - inserts bookmarks (bookmarks.tsv: <ms>\t<note>)
 - removes filler words (um, uh, ...) unless --keep-fillers
 - fixes spelling of names/jargon from vocab.txt ("Term" or "Term: alias, alias")
@@ -144,7 +145,7 @@ def is_echo(you, them_segs, window_ms=2500):
     return ratio / len(yw) >= 0.6 or (covered >= 0.8 and len(yw) >= 4)
 
 
-def assign_speakers(them_segs, path):
+def assign_speakers(them_segs, path, label="Them"):
     """Label each 'Them' segment with the diarized speaker it overlaps most."""
     turns = []
     if path and os.path.exists(path):
@@ -162,7 +163,7 @@ def assign_speakers(them_segs, path):
                 best, best_ov = spk, ov
         if best is not None:
             order.setdefault(best, len(order) + 1)
-            seg["label"] = f"Them {order[best]}"
+            seg["label"] = f"{label} {order[best]}"
 
 
 def main():
@@ -171,6 +172,7 @@ def main():
     ap.add_argument("--you")
     ap.add_argument("--them")
     ap.add_argument("--speakers")
+    ap.add_argument("--them-label", default="Them", help='label for the --them track ("Speaker" in person)')
     ap.add_argument("--bookmarks")
     ap.add_argument("--vocab")
     ap.add_argument("--keep-fillers", action="store_true")
@@ -188,8 +190,8 @@ def main():
     for y in kept:
         y["label"] = "You"
     for t in them:
-        t["label"] = "Them"
-    assign_speakers(them, a.speakers)
+        t["label"] = a.them_label
+    assign_speakers(them, a.speakers, a.them_label)
 
     items = [(s["start"], 1, s["label"], s["text"]) for s in kept + them]
     items += [(ms, 0, "★", note) for ms, note in marks]

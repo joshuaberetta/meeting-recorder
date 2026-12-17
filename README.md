@@ -16,6 +16,8 @@ No virtual audio drivers (BlackHole etc.), no per-call setup, no cloud.
  ● REC 00:03:12   m mic · x mute · o output · b bookmark · t topics · q stop
 
  Now    Hosting budget and AWS costs · 8s ago
+ Decided ✓ Keep the React migration on the Q2 plan
+         ✓ Move staging to a smaller instance
  Themes Form builder migration to React  ·  Q2 deadline  ·  AWS cost increase
 
  Live subtitles
@@ -81,6 +83,8 @@ rec -lt standup        # live subtitles while recording + final transcript
 rec -Tt standup        # live subtitles + current topic / key themes + transcript
 rec -Tat standup       # …and ask Claude questions about the meeting (a)
 rec -t -s 3 standup    # transcript with 3 remote speakers separated
+rec -lt -S standup     # live subtitles label remote speakers (Them 1, Them 2, …) too
+rec -pl offsite        # in-person meeting: room mic, Speaker 1 / 2 / … live and in the transcript
 rec -n                 # personal notes: just you, talking to your Mac
 rec -ln ideas          # …with live subtitles
 rec -h                 # main flags and usage (--help for everything)
@@ -93,7 +97,7 @@ Output goes to `~/Recordings/Meetings/` (override with `MEETING_RECORDINGS_DIR`)
 | `2026-01-14_0930_standup.m4a` | mixed recording |
 | `….txt` | transcript (`-t`) |
 | `….live.txt` | live subtitle log (`-l`) |
-| `….topics.txt` | key themes + a timeline of topic changes (`-T`) |
+| `….topics.txt` | key themes, decisions + a timeline of topic changes (`-T`) |
 | `….system.m4a` / `….mic.m4a` | separate tracks (`-k`) |
 | `….bookmarks.txt` | bookmarks, when not transcribing |
 
@@ -101,20 +105,38 @@ Notes (`-n`) go to `~/Recordings/Notes/` instead (override with `MEETING_NOTES_D
 `<date>_<time>_notes.m4a` + `.txt`. Only the mic is recorded, so music or videos playing on the
 Mac don't end up in the transcript, and lines come out without a `You:` label.
 
+### In-person meetings
+
+`-p` is for a meeting around a table with this Mac's mic (or one USB / conference mic) picking up
+everyone. Only the mic is recorded and there's no You / Them split, since everyone is on the same
+track. Instead, voices are told apart: the transcript says `Speaker 1`, `Speaker 2`, …, and with
+`-l` the live subtitles do too. This needs the speaker-separation add-on
+(`record-meeting --setup-diarization`). Pass `-s N` if you know how many people are there; it's more
+accurate. `-T` and `-a` work as usual.
+
+Two notes on getting good results:
+- Put the mic in the middle of the table. The built-in MacBook mic is fine for a small room, but
+  people more than 2–3 m away come through quiet and get misheard. An omnidirectional USB
+  conference mic helps a lot.
+- Live labels are matched one speech chunk at a time, so they're rougher than the final
+  transcript: two people talking in one chunk get one label, and a voice can get a second number
+  early in the meeting. The transcript is diarized again over the whole recording when you stop.
+
 ### Options
 
 | Flag | |
 |---|---|
 | `-n` | notes mode: mic only, always transcribed, no labels, no mute sync, saved to `~/Recordings/Notes` |
+| `-p` | in-person meeting: room mic only, transcribed with `Speaker 1`, `Speaker 2`, … (also live with `-l`); `-s N` if you know how many |
 | `-k` | also keep the separate system / mic tracks |
 | `-t` | transcribe after recording |
 | `-l` | live subtitles while recording |
-| `-T` | live topics: current topic + key themes in the TUI (implies `-l`) |
+| `-T` | live topics: current topic, decisions + key themes in the TUI (implies `-l`) |
 | `-a` | ask Claude about the meeting while recording: press `a` (implies `-l`) |
 | `-m` | start with the mic muted |
 | `-M` | don't sync mute with Zoom / Teams / Meet |
 | `-N` | disable mic noise reduction |
-| `-S` | with `-t`: separate remote speakers (slow, roughly real time) |
+| `-S` | separate remote speakers: in the transcript with `-t` (slow, roughly real time), and in the live subtitles with `-l` |
 | `-s N` | like `-S` with a known number of remote speakers |
 | `--recover` | finish recordings interrupted by a crash or kill |
 | `--setup-diarization` | install the speaker-separation add-on |
@@ -180,17 +202,22 @@ inventing text (e.g. fake speaker names), especially when given a prompt.
 
 ## Live topics
 
-`-T` adds a panel above the live subtitles with what's being discussed **now** and the meeting's
-**key themes** so far. Every ~20 s, when there's new speech, the subtitles go to a model together
+`-T` adds a panel above the live subtitles with what's being discussed **now**, the **decisions**
+made so far (the latest three; the rest are in the topics file) and the meeting's **key themes**. Every ~20 s, when there's new speech, the subtitles go to a model together
 with its previous answer, so themes keep their wording and the topic only changes when the
 conversation moves on. Press `t` to hide the panel. When you stop, `<name>.topics.txt` gets the
-final themes and a timestamped timeline of topic changes, which works as a rough agenda:
+final themes, the decisions with when they were first picked up, and a timestamped timeline of
+topic changes, which works as a rough agenda:
 
 ```
 Themes:
   - Form builder migration to React
   - Skip logic editor complexity
   - Hosting cost increase
+
+Decisions:
+  [00:00:58] Keep the React migration on the Q2 plan
+  [00:01:40] Move staging to a smaller instance
 
 Topics:
 [00:00:12] Form builder migration to React
