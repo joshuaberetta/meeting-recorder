@@ -150,7 +150,7 @@ Two notes on getting good results:
 | `x` | mute / unmute your mic (your track records silence, timeline stays aligned) |
 | `s` | turn mute sync with the meeting app on / off |
 | `b` | bookmark this moment, optionally type a note |
-| `r` | restart audio capture without stopping the recording (if the meeting audio cuts out); a second or two is lost, the timeline stays aligned. Happens automatically if system audio stops arriving for 3 s while the mic keeps going |
+| `r` | restart audio capture without stopping the recording (if the meeting audio cuts out); a second or two is lost, the timeline stays aligned. Usually not needed: a watchdog does this automatically (see How it works) |
 | `t` | show / hide the topics panel (`-T`) |
 | `a` | ask Claude a question about the meeting so far (`-a`); Esc closes the answer |
 | ↑/↓ `j`/`k`, PgUp/PgDn `space`, `g`/`G` | scroll back through the subtitles (`-l`); the view pauses while you read, `G` or Esc goes back to live |
@@ -263,6 +263,15 @@ is `ask.log` in the session dir while recording.
   its own CAF file, padding gaps with silence so both stay on the same timeline. Draws the TUI,
   handles device switching, mute sync, and (with `-l`) cuts speech chunks at pauses and streams
   them to the Parakeet worker (or `whisper-server`).
+  A watchdog on its own thread checks every second that capture is real and restarts the stream
+  (keeping the files) when it isn't: a source stops delivering audio for 3 s, the mic delivers
+  pure digital silence while not muted, or the meeting audio is playing but the system track is
+  silent. That last case was the cause of the cut-offs on 17 Dec. ScreenCaptureKit kept
+  delivering silent buffers and didn't report an error, so the watchdog confirms it against a
+  separate Core Audio tap of the output, used only to measure whether sound is playing. The OUT
+  line shows `watchdog ✓` once the tap is working. Restarts back off (30 s, 60 s, then every
+  2 min) if they don't help, and each one goes to `capture.log`.
+  `meeting-capture --probe-tap` checks that the tap hears what's playing.
 - `parakeet-worker.c` — small front-end for whisper.cpp's `libparakeet`: `batch` transcribes the
   speech regions found by Silero VAD into sentence-level timestamps; `serve` keeps the model loaded
   for live subtitles. Compiled automatically on first use.

@@ -38,11 +38,20 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var finished = false
     private var failedConversions: [SCStreamOutputType: Int] = [:]
     private var lastFormat: [SCStreamOutputType: AVAudioFormat] = [:]
+    private var audibleAt: [SCStreamOutputType: Double] = [:]    // last buffer with real (pre-mute) signal
     // Restart state, main thread only.
     private(set) var restarting = false
+    // Watchdog: its own queue, so a busy TUI can't delay it.
+    private let watchQueue = DispatchQueue(label: "capture.watchdog")
     private var watchdog: DispatchSourceTimer?
-    private var autoRestarts = 0            // consecutive watchdog restarts without system audio coming back
+    private var probe: SystemAudioProbe?           // independent Core Audio tap of the system output
+    private var probeOutput: AudioDeviceID = 0
+    private var probeUseful = false                 // the tap has heard something this session
+    private var streaks: [String: Int] = [:]        // seconds each stall condition has held
+    private var attempts: [String: Int] = [:]       // auto restarts per condition since it last cleared
+    private var lastTry: [String: Double] = [:]
     private var lastAutoRestart = 0.0
+    private(set) var watchStatus = ""               // for the TUI
     private let log: FileHandle?
     private let logLock = NSLock()
 
@@ -144,12 +153,16 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    /// Every second: if system audio buffers stop arriving while the mic's still do, the
-    /// system-audio side of the stream has stalled (seen after output-device / sample-rate
-    /// changes, e.g. a notification grabbing the speaker) and SCStream won't report it. Restart.
+    /// Runs every second on its own queue and restarts capture when it isn't really capturing:
+    /// - no buffers from a source for 3 s (the stream stalled without telling us);
+    /// - system audio digitally silent while a Core Audio tap of the same output hears sound
+    ///   (ScreenCaptureKit keeps delivering zeros after some output changes; seen 17 Dec);
+    /// - without a working tap: system audio exactly zero for 45 s while you're talking;
+    /// - the mic delivering exact zeros (real mics never do) for 5 s while not muted.
+    /// Each condition is retried with backoff and resets once it clears.
     private func startWatchdog() {
-        guard !micOnly, watchdog == nil else { return }
-        let t = DispatchSource.makeTimerSource(queue: .main)
+        guard watchdog == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: watchQueue)
         t.schedule(deadline: .now() + 1, repeating: 1)
         t.setEventHandler { [weak self] in self?.checkStall() }
         t.resume()
@@ -157,20 +170,68 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func checkStall() {
-        guard !stopping, !restarting, stream != nil else { return }
         let now = Self.hostNow()
-        let (sysAt, micAt) = queue.sync {
-            (max(lastBuffer[.audio] ?? 0, streamStarted), lastBuffer[.microphone] ?? 0)
+        // Keep the tap on the current default output (rebuilt when it changes).
+        if !micOnly {
+            let out = defaultDevice(kAudioHardwarePropertyDefaultOutputDevice)
+            if out != probeOutput {   // (a failed tap isn't retried until the output changes)
+                probe?.stop()
+                probeOutput = out
+                probe = SystemAudioProbe(output: out)
+                if let e = probe?.error { note("system audio check (Core Audio tap) unavailable: \(e)"); probe = nil }
+            }
         }
-        if sysAt > lastAutoRestart, autoRestarts > 0 { autoRestarts = 0 }   // system audio came back
-        // If restarting doesn't bring system audio back, maybe nothing is producing it: try once
-        // more after 30 s, then leave it (each restart costs the mic a second or two) until
-        // system audio flows again. The TUI's "no meeting audio" warning points at r.
-        let delays: [Double] = [3, 30]
-        guard autoRestarts < delays.count, now - micAt < 1, now - sysAt > delays[autoRestarts] else { return }
-        autoRestarts += 1
+        // Plain reads of main-thread flags (no main.sync: shutdown may be waiting on this queue).
+        let busy = stopping || restarting || stream == nil
+        if busy { streaks.removeAll(); return }
+        let (started, last, heard, muted) = queue.sync { (streamStarted, lastBuffer, audibleAt, _micMuted) }
+        guard now - started > 3 else { return }   // give a fresh stream a moment
+        let age = { (t: SCStreamOutputType) in now - max(last[t] ?? 0, started) }
+        let quiet = { (t: SCStreamOutputType) in now - max(heard[t] ?? 0, started) }
+        let tapHears = probe.map { now - $0.audibleAt < 1.2 } ?? false
+        if tapHears { probeUseful = true }
+
+        // holds: the problem is visible this second (must hold `after` s in a row to act).
+        // healthy: proof it's fixed, which resets the backoff. (Not just "!holds": the tap goes
+        // quiet in every pause, which says nothing about whether the capture works.)
+        let micOK = quiet(.microphone) < 1.5, sysOK = quiet(.audio) < 1.2
+        var conditions: [(key: String, holds: Bool, healthy: Bool, after: Int, why: String)] = [
+            ("mic-stalled", age(.microphone) > 1.5, age(.microphone) < 1.5, 3, "Mic audio stopped arriving"),
+            ("mic-zeros", !muted && age(.microphone) < 1.5 && !micOK, micOK, 5, "Mic is delivering pure silence"),
+        ]
+        if !micOnly {
+            conditions += [
+                ("sys-stalled", age(.audio) > 1.5, age(.audio) < 1.5, 3, "System audio stopped arriving"),
+                ("sys-silent", tapHears && !sysOK, sysOK, 3, "Meeting audio is playing but not being captured"),
+                ("sys-zeros", !probeUseful && !sysOK && micOK, sysOK, 45, "No system audio at all for 45 s"),
+            ]
+        }
+        var fire: (String, String)?
+        for c in conditions {
+            if c.healthy { attempts[c.key] = nil }
+            guard c.holds else { streaks[c.key] = nil; continue }
+            let n = streaks[c.key, default: 0] + 1
+            streaks[c.key] = n
+            // Each try needs the problem visible for `after` s in a row; after a try that didn't
+            // fix it, wait 30 s, 60 s, then 2 min between tries. Guesses
+            // (pure zeros without the tap to confirm, which a silent call or a hardware mute can
+            // also produce) get two tries, since each restart costs a second or two of audio.
+            let tries = attempts[c.key, default: 0]
+            let guess = c.key == "sys-zeros" || c.key == "mic-zeros"
+            if guess && tries >= 2 { continue }
+            let backoff = tries == 0 ? 0.0 : [30.0, 60, 120][min(tries - 1, 2)]
+            if n >= c.after, now - (lastTry[c.key] ?? 0) >= backoff, fire == nil, now - lastAutoRestart > 2 {
+                fire = (c.key, c.why)
+            }
+        }
+        let status = probe == nil ? (micOnly ? "" : "watchdog (no tap)") : probeUseful ? "watchdog ✓" : "watchdog"
+        DispatchQueue.main.async { self.watchStatus = status }
+        guard let (key, why) = fire else { return }
+        attempts[key, default: 0] += 1
+        lastTry[key] = now
+        streaks[key] = 0
         lastAutoRestart = now
-        restart("System audio stopped for \(Int(now - sysAt))s")
+        DispatchQueue.main.async { self.restart(why) }
     }
 
     /// Switch the captured microphone mid-recording (nil = system default).
@@ -215,8 +276,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             // Device switches can change the format (e.g. Bluetooth mic at 16 kHz mono).
             // Muted: keep writing (silence) so the mic track stays on the timeline.
             let muted = type == .microphone && _micMuted
+            let rawPeak = Self.peak(of: buf)
+            if rawPeak > 0.00003 { audibleAt[type] = Self.hostNow() }   // above -90 dB: real signal
             if muted {
-                mutedPeak = max(mutedPeak ?? 0, Self.peak(of: buf))
+                mutedPeak = max(mutedPeak ?? 0, rawPeak)
                 for b in UnsafeMutableAudioBufferListPointer(buf.mutableAudioBufferList) {
                     if let p = b.mData { memset(p, 0, Int(b.mDataByteSize)) }
                 }
@@ -251,7 +314,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             try file.write(from: out)
             written[type, default: 0] += Int64(out.frameLength)
-            peaks[type] = max(peaks[type] ?? 0, Self.peak(of: buf))
+            peaks[type] = max(peaks[type] ?? 0, muted ? 0 : rawPeak)
             if !muted { live?.feed(buf, from: type) }
         } catch {
             ui.flash("write error (\(type == .audio ? "system" : "mic")): \(error.localizedDescription)")
@@ -339,6 +402,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stop() async {
         await MainActor.run { watchdog?.cancel(); watchdog = nil }
+        watchQueue.async { self.probe?.stop(); self.probe = nil }
         try? await stream?.stopCapture()
         finish()
         note("capture stopped")
@@ -365,6 +429,84 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             files.removeAll()  // closes/flushes files
         }
     }
+}
+
+// MARK: - System audio check (Core Audio process tap)
+
+/// Listens to the system output through a Core Audio tap, a separate path from ScreenCaptureKit,
+/// only to measure whether sound is playing. If the tap hears sound while the ScreenCaptureKit
+/// system track is silent, the capture is broken and gets restarted. Our own process is excluded.
+final class SystemAudioProbe {
+    private(set) var error: String?
+    private var tapID = AudioObjectID(kAudioObjectUnknown)
+    private var aggID = AudioObjectID(kAudioObjectUnknown)
+    private var procID: AudioDeviceIOProcID?
+    private let lock = NSLock()
+    private var _audibleAt = 0.0
+    private var _callbacks = 0, _peak: Float = 0
+    var audibleAt: Double { lock.lock(); defer { lock.unlock() }; return _audibleAt }
+    var stats: (callbacks: Int, peak: Float) { lock.lock(); defer { lock.unlock() }; return (_callbacks, _peak) }
+
+    init(output: AudioDeviceID) {
+        guard #available(macOS 14.2, *) else { error = "needs macOS 14.2"; return }
+        guard let outUID = deviceString(output, kAudioDevicePropertyDeviceUID) else { error = "no output device"; return }
+        var me = AudioObjectID(kAudioObjectUnknown)
+        var pid = getpid()
+        var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
+                                           mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        _ = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, UInt32(MemoryLayout<pid_t>.size), &pid, &size, &me)
+        let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: me == kAudioObjectUnknown ? [] : [me])
+        desc.isPrivate = true
+        desc.muteBehavior = .unmuted
+        var st = AudioHardwareCreateProcessTap(desc, &tapID)
+        guard st == noErr else { error = "couldn't create tap (\(st))"; return }
+        let agg: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "meeting-recorder check",
+            kAudioAggregateDeviceUIDKey: "meeting-recorder-check-\(UUID().uuidString)",
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceMainSubDeviceKey: outUID,
+            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outUID]],
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceTapListKey: [[kAudioSubTapUIDKey: desc.uuid.uuidString, kAudioSubTapDriftCompensationKey: true]],
+        ]
+        st = AudioHardwareCreateAggregateDevice(agg as CFDictionary, &aggID)
+        guard st == noErr else { error = "couldn't create aggregate device (\(st))"; stop(); return }
+        st = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, nil) { [weak self] _, input, _, _, _ in
+            guard let self else { return }
+            var peak: Float = 0
+            for b in UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input)) {
+                guard let p = b.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                let n = Int(b.mDataByteSize) / MemoryLayout<Float>.size
+                for i in 0..<n { peak = max(peak, abs(p[i])) }
+            }
+            let t = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
+            self.lock.lock()
+            self._callbacks += 1
+            self._peak = max(self._peak, peak)
+            if peak > 0.003 { self._audibleAt = t }   // about -50 dB: actual sound, not dither
+            self.lock.unlock()
+        }
+        guard st == noErr else { error = "couldn't read the tap (\(st))"; stop(); return }
+        st = AudioDeviceStart(aggID, procID)
+        guard st == noErr else { error = "couldn't start the tap (\(st))"; stop(); return }
+    }
+
+    func stop() {
+        if aggID != kAudioObjectUnknown {
+            if let procID { AudioDeviceStop(aggID, procID); AudioDeviceDestroyIOProcID(aggID, procID) }
+            AudioHardwareDestroyAggregateDevice(aggID)
+            aggID = AudioObjectID(kAudioObjectUnknown)
+        }
+        procID = nil
+        if tapID != kAudioObjectUnknown {
+            if #available(macOS 14.2, *) { AudioHardwareDestroyProcessTap(tapID) }
+            tapID = AudioObjectID(kAudioObjectUnknown)
+        }
+    }
+
+    deinit { stop() }
 }
 
 // MARK: - Live subtitles (via a running whisper-server)
@@ -1460,7 +1602,7 @@ final class UI {
         if ask != nil { keysHelp = keysHelp.replacingOccurrences(of: "b bookmark", with: "b bookmark · a ask Claude") }
         var rows: [String] = micOnly ? [] : [
             line("OUT", sys, width),
-            dim("     ↳ " + fit("\(outName) · all system audio is recorded", cols - 8)),
+            dim("     ↳ " + fit("\(outName) · all system audio is recorded\(recorder.watchStatus.isEmpty ? "" : " · " + recorder.watchStatus)", cols - 8)),
         ]
         rows += [
             line("MIC", mic, width),
@@ -1625,6 +1767,16 @@ final class UI {
 var args = Array(CommandLine.arguments.dropFirst())
 if args.first == "--probe-mute" {   // debugging aid: print what the mute watcher sees
     print(MeetingMuteWatcher.detect())
+    exit(0)
+}
+if args.first == "--probe-tap" {   // debugging aid: does the Core Audio tap hear system audio?
+    let p = SystemAudioProbe(output: defaultDevice(kAudioHardwarePropertyDefaultOutputDevice))
+    if let e = p.error { print("tap unavailable: \(e)"); exit(1) }
+    print("listening 5 s — play something…")
+    Thread.sleep(forTimeInterval: 5)
+    let (n, peak) = p.stats
+    print("callbacks: \(n), peak: \(peak > 0 ? String(format: "%.1f dB", 20 * log10(peak)) : "silence")")
+    p.stop()
     exit(0)
 }
 var liveURL: URL? = nil
