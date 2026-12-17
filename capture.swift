@@ -3,7 +3,8 @@
 // With --live <url>, posts speech chunks to whisper-server and shows subtitles (log: <outdir>/live.txt).
 // Mic mute follows Zoom / Teams / Google Meet (needs Accessibility permission); s toggles sync.
 // With --mic-only (personal notes), only the mic is captured and there's no mute sync.
-// Keys while recording: m = change mic, x = mute mic, o = change output, b = bookmark, q / Ctrl-C = stop.
+// Keys while recording: m = change mic, x = mute mic, o = change output, b = bookmark,
+// r = restart capture (keeps the files; also automatic if system audio stalls), q / Ctrl-C = stop.
 // With --ask, a asks Claude a question about the meeting so far (answered by ask.py).
 // Subtitles scroll like less: ↑/↓ j/k, PgUp/PgDn space, g/G, / search, n/N next/previous match, Esc = live.
 import AppKit
@@ -31,9 +32,39 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         set { queue.sync { _micMuted = newValue } }
     }
 
+    // Watchdog state, guarded by `queue`.
+    private var lastBuffer: [SCStreamOutputType: Double] = [:]   // host time of the last buffer
+    private var streamStarted = 0.0                               // host time the current stream started
+    private var finished = false
+    private var failedConversions: [SCStreamOutputType: Int] = [:]
+    private var lastFormat: [SCStreamOutputType: AVAudioFormat] = [:]
+    // Restart state, main thread only.
+    private(set) var restarting = false
+    private var watchdog: DispatchSourceTimer?
+    private var autoRestarts = 0            // consecutive watchdog restarts without system audio coming back
+    private var lastAutoRestart = 0.0
+    private let log: FileHandle?
+    private let logLock = NSLock()
+
     init(outDir: URL, micUID: String?) {
         self.outDir = outDir
         self.micUID = micUID
+        let logURL = outDir.appendingPathComponent("capture.log")
+        if !FileManager.default.fileExists(atPath: logURL.path) {
+            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        }
+        log = try? FileHandle(forWritingTo: logURL)
+        _ = try? log?.seekToEnd()
+    }
+
+    private static func hostNow() -> Double { CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) }
+
+    /// Append a timestamped line to <outdir>/capture.log (stderr is the TUI, so it can't go there).
+    func note(_ s: String) {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        logLock.lock(); defer { logLock.unlock() }
+        log?.write(Data("\(f.string(from: Date())) \(s)\n".utf8))
     }
 
     func start() async throws {
@@ -59,6 +90,87 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         try s.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue)
         try await s.startCapture()
         stream = s
+        let now = Self.hostNow()
+        queue.sync { streamStarted = now }
+        note("capture started (mic: \(micUID ?? "system default"))")
+        DispatchQueue.main.async { self.startWatchdog() }
+    }
+
+    // MARK: restart (manual r key, watchdog, and stream errors share this path)
+
+    /// Replace the SCStream with a fresh one. The open system.caf / mic.caf stay open and the
+    /// gap is padded with silence, so the timeline stays aligned and only a second or two is lost.
+    /// Call on main.
+    func restart(_ why: String, streamDied: Bool = false) {
+        guard !stopping, !restarting else { return }
+        restarting = true
+        note("restarting capture: \(why)")
+        ui.flash("\(why) — restarting capture…", warn: true)
+        let old = stream
+        stream = nil
+        Task {
+            if !streamDied { try? await old?.stopCapture() }
+            var lastError: Error?
+            for attempt in 1...3 {
+                guard !stopping else { break }
+                // If the chosen mic is gone, fall back to the system default.
+                if let uid = self.micUID,
+                   !audioDevices(kAudioObjectPropertyScopeInput).contains(where: { $0.uid == uid }) {
+                    self.micUID = nil
+                    self.cfg.microphoneCaptureDeviceID = nil
+                }
+                do {
+                    try await self.start()
+                    lastError = nil
+                    break
+                } catch {
+                    lastError = error
+                    self.note("restart attempt \(attempt) failed: \(error.localizedDescription)")
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+            }
+            let failure = lastError
+            await MainActor.run {
+                self.restarting = false
+                guard !stopping else { return }
+                if let lastError = failure {
+                    ui.stop()
+                    fputs("capture stopped and could not restart: \(lastError.localizedDescription)\n", stderr)
+                    self.finish()
+                    exit(1)
+                }
+                ui.flash("Capture restarted")
+            }
+        }
+    }
+
+    /// Every second: if system audio buffers stop arriving while the mic's still do, the
+    /// system-audio side of the stream has stalled (seen after output-device / sample-rate
+    /// changes, e.g. a notification grabbing the speaker) and SCStream won't report it. Restart.
+    private func startWatchdog() {
+        guard !micOnly, watchdog == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + 1, repeating: 1)
+        t.setEventHandler { [weak self] in self?.checkStall() }
+        t.resume()
+        watchdog = t
+    }
+
+    private func checkStall() {
+        guard !stopping, !restarting, stream != nil else { return }
+        let now = Self.hostNow()
+        let (sysAt, micAt) = queue.sync {
+            (max(lastBuffer[.audio] ?? 0, streamStarted), lastBuffer[.microphone] ?? 0)
+        }
+        if sysAt > lastAutoRestart, autoRestarts > 0 { autoRestarts = 0 }   // system audio came back
+        // If restarting doesn't bring system audio back, maybe nothing is producing it: try once
+        // more after 30 s, then leave it (each restart costs the mic a second or two) until
+        // system audio flows again. The TUI's "no meeting audio" warning points at r.
+        let delays: [Double] = [3, 30]
+        guard autoRestarts < delays.count, now - micAt < 1, now - sysAt > delays[autoRestarts] else { return }
+        autoRestarts += 1
+        lastAutoRestart = now
+        restart("System audio stopped for \(Int(now - sysAt))s")
     }
 
     /// Switch the captured microphone mid-recording (nil = system default).
@@ -69,7 +181,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type != .screen, sb.isValid else { return }
+        guard type != .screen, sb.isValid, !finished else { return }
+        lastBuffer[type] = Self.hostNow()
         let n = CMSampleBufferGetNumSamples(sb)
         guard n > 0,
               let fd = CMSampleBufferGetFormatDescription(sb),
@@ -108,7 +221,25 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
                     if let p = b.mData { memset(p, 0, Int(b.mDataByteSize)) }
                 }
             }
-            guard let out = buf.format == target ? buf : convert(buf, to: target, for: type) else { return }
+            if lastFormat[type] != buf.format {
+                if lastFormat[type] != nil {
+                    note("\(type == .audio ? "system" : "mic") format changed: \(lastFormat[type]!) → \(buf.format)")
+                }
+                lastFormat[type] = buf.format
+            }
+            guard let out = buf.format == target ? buf : convert(buf, to: target, for: type) else {
+                // Dropped: the silence padding fills the hole once conversion works again.
+                let fails = failedConversions[type, default: 0] + 1
+                failedConversions[type] = fails
+                if fails == 1 || fails % 500 == 0 {
+                    let which = type == .audio ? "system" : "mic"
+                    note("\(which) audio conversion failed (\(fails)x): \(buf.format) → \(target)")
+                    ui.flash("⚠ Couldn't convert \(which) audio (\(fails)x) — press r to restart capture", warn: true)
+                }
+                converters[type] = nil   // rebuild the converter next time
+                return
+            }
+            failedConversions[type] = 0
 
             // Keep the file on the real timeline: pad with silence when buffers were missing
             // (device switches, dropouts, apps that stop sending audio while silent).
@@ -193,38 +324,24 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     /// the gap is padded with silence, so the recording stays continuous.
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         DispatchQueue.main.async {
-            guard !stopping else { return }
+            guard !stopping, stream === self.stream else { return }   // ignore streams we replaced
             self.restarts += 1
+            self.note("stream stopped with error: \(error.localizedDescription)")
             guard self.restarts <= 10 else {
                 ui.stop()
                 fputs("capture stopped: \(error.localizedDescription)\n", stderr)
                 self.finish()
                 exit(1)
             }
-            ui.flash("Capture interrupted (\(error.localizedDescription)) — restarting…", warn: true)
-            Task {
-                // If the chosen mic is gone, fall back to the system default.
-                if let uid = self.micUID,
-                   !audioDevices(kAudioObjectPropertyScopeInput).contains(where: { $0.uid == uid }) {
-                    self.micUID = nil
-                }
-                self.stream = nil
-                do {
-                    try await self.start()
-                    ui.flash("Capture restarted")
-                } catch {
-                    ui.stop()
-                    fputs("capture stopped and could not restart: \(error.localizedDescription)\n", stderr)
-                    self.finish()
-                    exit(1)
-                }
-            }
+            self.restart("Capture interrupted (\(error.localizedDescription))", streamDied: true)
         }
     }
 
     func stop() async {
+        await MainActor.run { watchdog?.cancel(); watchdog = nil }
         try? await stream?.stopCapture()
         finish()
+        note("capture stopped")
     }
 
     /// Seconds since the start of the recording timeline (earliest track start).
@@ -243,6 +360,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func finish() {
         queue.sync {
+            finished = true    // a stream started by a racing restart must not reopen (overwrite) the files
             writeOffsets()
             files.removeAll()  // closes/flushes files
         }
@@ -1173,6 +1291,7 @@ final class UI {
         case .char("q"): shutdown()
         case .char("b"): startBookmark()
         case .char("x"): toggleMute()
+        case .char("r"): recorder.restart("Restart requested")
         case .char("s") where !micOnly: toggleSync()
         case .char("t") where topics != nil: showTopics.toggle()
         default: break
@@ -1254,8 +1373,8 @@ final class UI {
         let dim = { (s: String) in "\u{1B}[90m\(s)\u{1B}[0m" }
 
         let micInfo = micOnly ? "\(micName) · notes (mic only)" : "\(micName) · \(syncLabel)"
-        var keysHelp = micOnly ? "m mic · x mute · b bookmark · q stop"
-                               : "m mic · x mute · s sync · o output · b bookmark · q stop"
+        var keysHelp = micOnly ? "m mic · x mute · b bookmark · r restart capture · q stop"
+                               : "m mic · x mute · s sync · o output · b bookmark · r restart capture · q stop"
         if topics != nil { keysHelp = keysHelp.replacingOccurrences(of: "b bookmark", with: "b bookmark · t topics") }
         if ask != nil { keysHelp = keysHelp.replacingOccurrences(of: "b bookmark", with: "b bookmark · a ask Claude") }
         var rows: [String] = micOnly ? [] : [
@@ -1287,7 +1406,7 @@ final class UI {
         let micQuiet = Int(Date().timeIntervalSince(lastMicSound))
         let outQuiet = Int(Date().timeIntervalSince(lastOutSound))
         if micQuiet >= 60 && !recorder.micMuted { rows.append(yellow("⚠ MIC silent for \(micQuiet)s — wrong mic, hardware mute or disconnected? (m to change)")) }
-        if outQuiet >= 60 && !micOnly { rows.append(yellow("⚠ No meeting audio for \(outQuiet)s — is the call playing on this Mac?")) }
+        if outQuiet >= 60 && !micOnly { rows.append(yellow("⚠ No meeting audio for \(outQuiet)s — is the call playing on this Mac? (r restarts capture)")) }
         if Date() < messageUntil {
             rows.append(messageWarn ? yellow(message) : " \u{1B}[32m\(fit(message, cols - 2))\u{1B}[0m")
         }

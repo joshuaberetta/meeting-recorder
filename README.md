@@ -128,6 +128,7 @@ Mac don't end up in the transcript, and lines come out without a `You:` label.
 | `x` | mute / unmute your mic (your track records silence, timeline stays aligned) |
 | `s` | turn mute sync with the meeting app on / off |
 | `b` | bookmark this moment, optionally type a note |
+| `r` | restart audio capture without stopping the recording (if the meeting audio cuts out); a second or two is lost, the timeline stays aligned. Happens automatically if system audio stops arriving for 3 s while the mic keeps going |
 | `t` | show / hide the topics panel (`-T`) |
 | `a` | ask Claude a question about the meeting so far (`-a`); Esc closes the answer |
 | ↑/↓ `j`/`k`, PgUp/PgDn `space`, `g`/`G` | scroll back through the subtitles (`-l`); the view pauses while you read, `G` or Esc goes back to live |

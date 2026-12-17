@@ -67,7 +67,7 @@ Options:
   --recover              finish recordings interrupted by a crash
   --setup-diarization    install the speaker-separation add-on
 
-Keys: m mic · x mute · s mute sync · o output · b bookmark · t topics · q stop
+Keys: m mic · x mute · s mute sync · o output · b bookmark · t topics · r restart capture · q stop
 EOF
 }
 
@@ -270,6 +270,10 @@ finalize() {
 
   if [[ -s "$S/live.txt" ]]; then cp "$S/live.txt" "$BASE.live.txt"; saved subtitles "$BASE.live.txt"; fi
   if [[ -s "$S/topics.txt" ]]; then cp "$S/topics.txt" "$BASE.topics.txt"; saved topics "$BASE.topics.txt"; fi
+  # Capture log: only worth keeping if something went wrong (restarts, stalls, format changes).
+  if [[ -f "$S/capture.log" ]] && grep -qv 'capture st' "$S/capture.log"; then
+    cp "$S/capture.log" "$BASE.capture.log"; saved "capture log" "$BASE.capture.log"
+  fi
   if [[ -s "$S/ask.txt" ]]; then cp "$S/ask.txt" "$BASE.ask.txt"; saved questions "$BASE.ask.txt"; fi
 
   if (( TRANSCRIBE )); then
@@ -443,6 +447,8 @@ main() {
 
   # Ctrl-C should stop the helper (which finalizes files), not kill this script.
   trap ':' INT
+  # Keep the Mac from idle-sleeping mid-meeting; exits with this script.
+  caffeinate -i -w $$ 2>/dev/null &
   "$BIN" ${CAPTURE_ARGS[@]+"${CAPTURE_ARGS[@]}"} "$S" || true
   cleanup; SERVER_PID="" TOPICS_PID="" LLM_PID="" ASK_PID=""
 
