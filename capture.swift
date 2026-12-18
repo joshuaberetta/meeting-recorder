@@ -7,6 +7,8 @@
 // r = restart capture (keeps the files; also automatic if system audio stalls), q / Ctrl-C = stop.
 // With --ask, a asks Claude a question about the meeting so far (answered by ask.py).
 // Subtitles scroll like less: ↑/↓ j/k, PgUp/PgDn space, g/G, / search, n/N next/previous match, Esc = live.
+// With --control (used by the Meeting Recorder app) there's no TUI: the state goes to <outdir>/status.json
+// ten times a second, and commands come in on stdin, one per line (see UI.command). Closing stdin stops.
 import AppKit
 import ApplicationServices
 import AVFoundation
@@ -1074,7 +1076,7 @@ enum Key { case up, down, pageUp, pageDown, home, end, esc, enter, char(Characte
 
 /// Live level waveforms, active devices, device pickers and subtitles, drawn on stderr.
 final class UI {
-    let tty = isatty(STDERR_FILENO) != 0 && isatty(STDIN_FILENO) != 0
+    let tty = !control && isatty(STDERR_FILENO) != 0 && isatty(STDIN_FILENO) != 0
     private let blocks = Array("▁▂▃▄▅▆▇█")
     private var sys: [Float?] = []
     private var mic: [Float?] = []
@@ -1127,6 +1129,7 @@ final class UI {
     func run() {
         start = Date()
         lastMicSound = start; lastOutSound = start
+        if control { runControl(); return }
         guard tty else {
             fputs(micOnly ? "Recording mic. Ctrl-C to stop.\n" : "Recording system audio + mic. Ctrl-C to stop.\n", stderr)
             return
@@ -1161,8 +1164,10 @@ final class UI {
         timer?.cancel(); timer = nil
         keys?.cancel(); keys = nil
         picker = nil
-        tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios)
-        fputs("\u{1B}[?7h\u{1B}[?25h\u{1B}[?1049l", stderr)  // autowrap, show cursor, leave alternate screen
+        if tty {
+            tcsetattr(STDIN_FILENO, TCSANOW, &savedTermios)
+            fputs("\u{1B}[?7h\u{1B}[?25h\u{1B}[?1049l", stderr)  // autowrap, show cursor, leave alternate screen
+        }
         fputs("Recorded \(clock()) · mic: \(micName)\(micOnly ? "" : " · output: \(outName)")\n", stderr)
     }
 
@@ -1443,7 +1448,7 @@ final class UI {
     private var syncLabel: String {
         guard syncEnabled else { return "mute sync off (s)" }
         switch meeting {
-        case .noPermission: return "mute sync: allow Accessibility for this terminal"
+        case .noPermission: return "mute sync: allow Accessibility for \(control ? "Meeting Recorder" : "this terminal")"
         case .noMeeting: return "mute sync: no Zoom/Teams/Meet call found"
         case .found(let st): return "⇄ synced with \(st.app)"
         }
@@ -1582,10 +1587,107 @@ final class UI {
         }
         if let m, db(m) > -70 { lastMicSound = Date() }   // real mics never sit below ~-70 dB
         if let s, db(s) > -60 { lastOutSound = Date() }
-        let keep = max(10, columns() - 16)
+        let keep = control ? 240 : max(10, columns() - 16)
         if sys.count > keep { sys.removeFirst(sys.count - keep) }
         if mic.count > keep { mic.removeFirst(mic.count - keep) }
         render()
+        if control { writeStatus() }
+    }
+
+    // MARK: control mode (the Meeting Recorder app)
+
+    private var controlBuf = Data()
+
+    private func runControl() {
+        running = true
+        let k = DispatchSource.makeReadSource(fileDescriptor: STDIN_FILENO, queue: .main)
+        k.setEventHandler { [weak self] in
+            guard let self else { return }
+            var b = [UInt8](repeating: 0, count: 4096)
+            let n = read(STDIN_FILENO, &b, b.count)
+            if n < 0 && (errno == EINTR || errno == EAGAIN) { return }
+            guard n > 0 else {   // the app went away: stop and save, as with q
+                self.keys?.cancel(); self.keys = nil
+                recorder.note("control input closed, stopping")
+                shutdown()
+                return
+            }
+            self.controlBuf.append(contentsOf: b[0..<n])
+            while let nl = self.controlBuf.firstIndex(of: 10) {
+                let line = String(decoding: self.controlBuf[self.controlBuf.startIndex..<nl], as: UTF8.self)
+                self.controlBuf.removeSubrange(self.controlBuf.startIndex...nl)
+                self.command(line.trimmingCharacters(in: .whitespaces))
+            }
+        }
+        k.resume()
+        keys = k
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now(), repeating: .milliseconds(100))
+        t.setEventHandler { [weak self] in self?.tick() }
+        t.resume()
+        timer = t
+    }
+
+    /// One command from the app: mute on|off|toggle · sync on|off · mic <uid> · output <uid> ·
+    /// bookmark [<ms>] [note] · restart · stop
+    private func command(_ line: String) {
+        let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
+        guard let cmd = parts.first else { return }
+        let arg = parts.count > 1 ? parts[1] : ""
+        switch cmd {
+        case "mute": setMuted(arg == "toggle" ? !recorder.micMuted : arg != "off", reason: nil)
+        case "sync" where !micOnly: if (arg != "off") != syncEnabled { toggleSync() }
+        case "mic":
+            refreshDevices(force: true)
+            if let d = inputs.first(where: { $0.uid == arg }) { apply(d, .mic) } else { flash("That mic isn't connected", warn: true) }
+        case "output" where !micOnly:
+            refreshDevices(force: true)
+            if let d = outputs.first(where: { $0.uid == arg }) { apply(d, .out) }
+        case "bookmark":
+            let p = arg.split(separator: " ", maxSplits: 1).map(String.init)
+            let now = Int(max(0, recorder.elapsed() ?? Date().timeIntervalSince(start)) * 1000)
+            if let ms = p.first.flatMap({ Int($0) }) { saveBookmark((ms, p.count > 1 ? p[1] : "")) }
+            else { saveBookmark((now, arg)) }
+        case "restart": recorder.restart("Restart requested")
+        case "stop": shutdown()
+        default: recorder.note("unknown control command: \(line)")
+        }
+    }
+
+    private func writeStatus() {
+        let levels = { (h: [Float?]) -> [Any] in
+            h.map { v -> Any in v.map { Double(max(self.db($0), -99)) } ?? NSNull() }
+        }
+        let now = Date()
+        var app = "", appMuted = false
+        if case .found(let st) = meeting { app = st.app; appMuted = st.muted }
+        let status: [String: Any] = [
+            "elapsed": recorder.elapsed() ?? now.timeIntervalSince(start),
+            "muted": recorder.micMuted,
+            "sync": syncEnabled && !noMuteSync,
+            "sync_label": noMuteSync ? "" : syncLabel,
+            "meeting_app": app,
+            "meeting_muted": appMuted,
+            "mic": micName,
+            "output": micOnly ? "" : outName,
+            "inputs": inputs.map { ["uid": $0.uid, "name": $0.name, "active": isActiveMic($0)] },
+            "outputs": micOnly ? [] : outputs.map { ["uid": $0.uid, "name": $0.name, "active": $0.id == outID] },
+            "watch": recorder.watchStatus,
+            "restarting": recorder.restarting,
+            "message": now < messageUntil ? message : "",
+            "message_warn": messageWarn,
+            "talking_muted": now < talkWarnUntil,
+            "mic_quiet": recorder.micMuted ? 0 : Int(now.timeIntervalSince(lastMicSound)),
+            "out_quiet": micOnly ? 0 : Int(now.timeIntervalSince(lastOutSound)),
+            "live_status": live?.status ?? "",
+            "bookmarks": bookmarkCount,
+            "mic_only": micOnly,
+            "in_person": inPerson,
+            "sys_levels": levels(sys),
+            "mic_levels": levels(mic),
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: status) else { return }
+        try? data.write(to: recorder.outDir.appendingPathComponent("status.json"), options: .atomic)
     }
 
     private func render() {
@@ -1781,10 +1883,11 @@ if args.first == "--probe-tap" {   // debugging aid: does the Core Audio tap hea
 }
 var liveURL: URL? = nil
 let startMuted = args.contains("--muted")
+let control = args.contains("--control")      // driven by the Meeting Recorder app (see UI.runControl)
 let inPerson = args.contains("--in-person")   // one room mic, several people: no You / Them
 let micOnly = inPerson || args.contains("--mic-only")
 let noMuteSync = micOnly || args.contains("--no-mute-sync")
-args.removeAll { $0 == "--no-mute-sync" || $0 == "--mic-only" || $0 == "--in-person" }
+args.removeAll { $0 == "--no-mute-sync" || $0 == "--mic-only" || $0 == "--in-person" || $0 == "--control" }
 var speakerWorker: SpeakerWorker? = nil
 if let i = args.firstIndex(of: "--live-speakers"), i + 4 < args.count {
     speakerWorker = SpeakerWorker(python: args[i + 1], script: args[i + 2], model: args[i + 3], count: Int(args[i + 4]) ?? 0)
@@ -1808,7 +1911,7 @@ if let i = args.firstIndex(of: "--live-worker"), i + 2 < args.count {
     args.removeSubrange(i...(i + 2))
 }
 guard let outPath = args.first(where: { !$0.hasPrefix("--") }) else {
-    fputs("usage: meeting-capture [--mic-only] [--muted] [--no-mute-sync] [--live <whisper-server url> | --live-worker <parakeet-worker> <model>] [--topics <topics.json>] [--ask] [--in-person] [--live-speakers <python> <live_speakers.py> <embedding.onnx> <n|0>] <output-dir>\n", stderr)
+    fputs("usage: meeting-capture [--mic-only] [--muted] [--no-mute-sync] [--live <whisper-server url> | --live-worker <parakeet-worker> <model>] [--topics <topics.json>] [--ask] [--in-person] [--control] [--live-speakers <python> <live_speakers.py> <embedding.onnx> <n|0>] <output-dir>\n", stderr)
     exit(2)
 }
 
@@ -1862,7 +1965,7 @@ Task {
         }
     } catch {
         fputs("Failed to start capture: \(error.localizedDescription)\n", stderr)
-        fputs("Grant Screen & System Audio Recording + Microphone access to your terminal in System Settings > Privacy & Security.\n", stderr)
+        fputs("Grant Screen & System Audio Recording + Microphone access to \(control ? "Meeting Recorder" : "your terminal") in System Settings > Privacy & Security.\n", stderr)
         exit(1)
     }
 }

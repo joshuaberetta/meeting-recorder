@@ -8,6 +8,41 @@ optionally — labelling who said what.
 
 No virtual audio drivers (BlackHole etc.), no per-call setup, no cloud.
 
+It comes two ways: **Meeting Recorder.app**, a normal Mac window for people who'd rather not touch
+the Terminal, and the `rec` command with a terminal UI. Both do the same things and save the same files.
+
+![Meeting Recorder during a call: level meters, live subtitles, the current topic and decisions, and Ask Claude](docs/screenshots/recording.png)
+
+| Start a recording | Read and replay it afterwards |
+|---|---|
+| ![Choosing online call, in person or notes, and what to switch on](docs/screenshots/setup.png) | ![A saved recording: player and transcript with clickable timestamps](docs/screenshots/library.png) |
+
+**[Download Meeting Recorder for Mac](https://github.com/joshuaberetta/meeting-recorder/releases/latest)**, then follow
+the [install guide](docs/INSTALL.md): about 10 minutes, once. It walks through everything, including
+the one-time "Open Anyway" step macOS asks for with apps from outside the App Store.
+
+## The app
+
+- **Pick what you're recording**: an online call (Zoom, Teams, Meet, anything), an in-person meeting
+  around one mic, or notes to yourself. Then switch on what you want: live subtitles, topics and
+  decisions, Ask Claude, a transcript afterwards, telling speakers apart.
+- **While recording**: level meters for the meeting and your mic, so you can see both are coming
+  through; mic and speaker pickers; Mute, Bookmark, and Stop and save. Subtitles scroll by and can
+  be searched. The topics panel shows what's being discussed and what was decided, and you can ask
+  Claude about the meeting so far. A banner warns you if you talk while muted, if your mic goes
+  silent, or if the meeting audio stops.
+- **Afterwards**: every recording is in the sidebar. Play it back, read the transcript, subtitles,
+  topics and questions, and click any time in the transcript to hear that moment.
+- A red dot in the menu bar while it records, with Mute, Bookmark and Stop.
+- Keyboard: ⌘R start, ⌘. stop, ⇧⌘M mute, ⌘B bookmark, ⌘L ask Claude, ⌥⌘F search the subtitles.
+- **Settings** (⌘,): your Claude API key (kept in the macOS keychain), which Claude models to use,
+  the transcription engine, and spelling fixes for names and jargon.
+
+With a checkout of this repo, `record-meeting --app` builds the app into `~/Applications` and opens
+it, running the scripts from the checkout (rebuilt whenever `gui.swift` changes).
+
+## The command line
+
 ```
  OUT ▁▂▅▇▆▃▁▂▅▆▇▅▃▁▁▂▃▅▆▇▅▃▂▁▂▅▆▇▆▅▃▂▁   -14 dB
      ↳ Headphones · all system audio is recorded
@@ -276,6 +311,15 @@ is `ask.log` in the session dir while recording.
   speech regions found by Silero VAD into sentence-level timestamps; `serve` keeps the model loaded
   for live subtitles. Compiled automatically on first use.
 - `record-meeting` — wrapper: session management, ffmpeg mixing / denoising, transcription, recovery.
+- `gui.swift` — the Mac app (SwiftUI, in kobo.ngo's design language). It runs `record-meeting` with
+  `MEETING_CONTROL=1`. The capture helper then skips the TUI, writes its state to `status.json` in the
+  session dir ten times a second, and takes commands (`mute`, `mic <id>`, `bookmark`, `stop`, …) on
+  stdin. The app reads subtitles, topics and answers from the same files the TUI does. Closing the
+  app mid-recording stops and saves. A release build (`record-meeting --release 0.1` makes
+  `dist/MeetingRecorder-0.1.dmg`) carries the scripts inside the app and runs them from
+  `~/Library/Application Support/Meeting Recorder`. It also picks up your login shell's environment,
+  so `PATH`, `AWS_PROFILE` and `TOPICS_*` work as they do in a terminal. `--demo recording` shows
+  made-up data, for screenshots.
 - `transcript.py` — merges both tracks' transcripts, removes mic lines that are just the meeting
   audio leaking in, strips fillers, fixes vocabulary, inserts bookmarks, applies speaker labels.
 - `topics.py` — with `-T`, follows the live subtitle log and asks the model for the current topic

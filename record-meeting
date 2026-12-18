@@ -19,6 +19,7 @@
 #   -s N  same as -S but with a known number of remote speakers (more accurate)
 #        record-meeting --recover              finish interrupted recordings
 #        record-meeting --setup-diarization    install the optional speaker-separation add-on
+#        record-meeting --app                  build (if needed) and open the Meeting Recorder app
 # While recording: [m] mic, [x] mute, [s] mute sync on/off, [o] output, [b] bookmark, [t] topics, [a] ask,
 #   [q]/Ctrl-C stop. Subtitles scroll like less: arrows / PgUp / PgDn / g / G, / search, n / N, Esc live.
 # Spelling fixes: ~/.config/meeting-recorder/vocab.txt ("Term" or "Term: misheard, variants")
@@ -71,6 +72,7 @@ Options:
 
   --recover              finish recordings interrupted by a crash
   --setup-diarization    install the speaker-separation add-on
+  --app                  open the Meeting Recorder app (a window instead of the terminal)
 
 Keys: m mic · x mute · s mute sync · o output · b bookmark · t topics · r restart capture · q stop
 EOF
@@ -240,8 +242,16 @@ transcribe() {
 }
 
 # Progress lines while saving: "  ✓ audio        /path" and "  … transcribing ...".
-saved() { printf '  \033[32m✓\033[0m %-11s %s\n' "$1" "$2" >&2; }
-step() { printf '  \033[90m… %s\033[0m\n' "$1" >&2; }
+# For the app (MEETING_CONTROL=1) they're tab-separated "@saved", "@step", … lines instead.
+CONTROL="${MEETING_CONTROL:-0}"
+saved() {
+  if [[ $CONTROL == 1 ]]; then printf '@saved\t%s\t%s\n' "$1" "$2" >&2
+  else printf '  \033[32m✓\033[0m %-11s %s\n' "$1" "$2" >&2; fi
+}
+step() {
+  if [[ $CONTROL == 1 ]]; then printf '@step\t%s\n' "$1" >&2
+  else printf '  \033[90m… %s\033[0m\n' "$1" >&2; fi
+}
 
 # Encode (and optionally transcribe) a session dir; delete raw audio only if everything worked.
 finalize() {
@@ -251,7 +261,11 @@ finalize() {
   sys_ms=0; mic_ms=0
   [[ -f "$S/offsets" ]] && source "$S/offsets"
   local SYS="$S/system.caf" MIC="$S/mic.caf"
-  [[ -f "$SYS" || -f "$MIC" ]] && printf '\nSaving \033[1m%s\033[0m \033[90m(takes a minute; Ctrl-C aborts, raw audio is kept)\033[0m\n' "$(basename "$BASE")" >&2
+  if [[ -f "$SYS" || -f "$MIC" ]]; then
+    if [[ $CONTROL == 1 ]]; then printf '@saving\t%s\n' "$(basename "$BASE")" >&2
+    else printf '\nSaving \033[1m%s\033[0m \033[90m(takes a minute; Ctrl-C aborts, raw audio is kept)\033[0m\n' "$(basename "$BASE")" >&2; fi
+    [[ $CONTROL == 1 ]] && step "mixing audio"
+  fi
   MIC_FX=""
   if (( DENOISE )) && [[ -f "$MIC" ]]; then
     local f; f="$(mic_denoise_filter "$MIC")"
@@ -294,7 +308,8 @@ finalize() {
     saved bookmarks "$BASE.bookmarks.txt"
   fi
   rm -rf "$S"
-  printf 'Done. \033[90m%s\033[0m\n' "$(dirname "$BASE")" >&2
+  if [[ $CONTROL == 1 ]]; then printf '@done\t%s\n' "$BASE" >&2
+  else printf 'Done. \033[90m%s\033[0m\n' "$(dirname "$BASE")" >&2; fi
 }
 
 recover() {
@@ -359,12 +374,89 @@ start_topics() {
   CAPTURE_ARGS+=(--topics "$S/topics.json")
 }
 
+# The Meeting Recorder app (gui.swift): a window for everything the TUI does.
+# --app / --build-app: a development build in ~/Applications (MEETING_APP_DIR) that runs the
+#   scripts in this checkout; rebuilt whenever gui.swift changes.
+# --release VERSION: a universal build with the scripts inside the app, packed as
+#   dist/MeetingRecorder-VERSION.dmg, for people who don't use git or Terminal.
+# Both are ad-hoc signed unless CODESIGN_IDENTITY names a certificate. macOS asks the app itself
+# for mic, screen & audio and Accessibility access.
+APP="${MEETING_APP_DIR:-$HOME/Applications}/Meeting Recorder.app"
+ENGINE_FILES=(record-meeting capture.swift parakeet-worker.c transcript.py topics.py ask.py diarize.py live_speakers.py)
+
+# build_app [app path] [version] [release]
+build_app() {
+  local app="${1:-$APP}" version="${2:-dev}" release="${3:-0}"
+  local exe="$app/Contents/MacOS/MeetingRecorder" src="$DIR/gui.swift" tmp repo_key=""
+  (( release )) || { [[ -x "$exe" && "$exe" -nt "$src" ]] && return 0; }
+  echo "Building $app ..." >&2
+  tmp="$(mktemp -d)"
+  if (( release )); then
+    for arch in arm64 x86_64; do
+      swiftc -O -parse-as-library -target "$arch-apple-macos15" "$src" -o "$tmp/MeetingRecorder-$arch" || { rm -rf "$tmp"; return 1; }
+    done
+    lipo -create "$tmp"/MeetingRecorder-* -output "$tmp/MeetingRecorder"
+  else
+    swiftc -O -parse-as-library "$src" -o "$tmp/MeetingRecorder" || { rm -rf "$tmp"; return 1; }
+    repo_key="<key>MRRepoDir</key><string>$DIR</string>"
+  fi
+  rm -rf "$app"
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+  mv "$tmp/MeetingRecorder" "$exe"
+  cat >"$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>Meeting Recorder</string>
+  <key>CFBundleDisplayName</key><string>Meeting Recorder</string>
+  <key>CFBundleIdentifier</key><string>local.meeting-recorder</string>
+  <key>CFBundleExecutable</key><string>MeetingRecorder</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$(date +%Y%m%d%H%M)</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Meeting Recorder records your side of the meeting from the microphone.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Meeting Recorder records the meeting audio playing on this Mac.</string>
+  $repo_key
+</dict></plist>
+EOF
+  if (( release )); then
+    mkdir -p "$app/Contents/Resources/engine"
+    for f in "${ENGINE_FILES[@]}"; do cp "$DIR/$f" "$app/Contents/Resources/engine/"; done
+    echo "$version $(git -C "$DIR" rev-parse --short HEAD 2>/dev/null)" >"$app/Contents/Resources/engine/VERSION"
+  fi
+  "$exe" --write-iconset "$tmp/AppIcon.iconset" && iconutil -c icns "$tmp/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns" || true
+  rm -rf "$tmp"
+  codesign --force --deep --sign "${CODESIGN_IDENTITY:--}" "$app" >/dev/null 2>&1 || echo "Note: couldn't sign the app." >&2
+  echo "Built $app" >&2
+}
+
+# release VERSION: dist/MeetingRecorder-VERSION.dmg with the app and an Applications link.
+release() {
+  local version="${1:?usage: record-meeting --release VERSION}" stage dmg
+  stage="$(mktemp -d)/Meeting Recorder"
+  mkdir -p "$stage" "$DIR/dist"
+  build_app "$stage/Meeting Recorder.app" "$version" 1 || return 1
+  ln -s /Applications "$stage/Applications"
+  dmg="$DIR/dist/MeetingRecorder-$version.dmg"
+  rm -f "$dmg"
+  hdiutil create -quiet -volname "Meeting Recorder $version" -srcfolder "$stage" -fs HFS+ -format UDZO "$dmg" || return 1
+  rm -rf "$(dirname "$stage")"
+  echo "$dmg" >&2
+}
+
 # Everything runs inside main(), and the last line exits: bash reads scripts lazily, so
 # editing this file while a recording is running would otherwise break the running copy.
 main() {
   case "${1:-}" in
     --recover) recover; exit ;;
     --setup-diarization) setup_diarization; exit ;;
+    --app) build_app && open "$APP"; exit ;;
+    --build-app) build_app; exit ;;
+    --release) shift; release "$@"; exit ;;
     -h) short_help; exit ;;
     --help) usage; exit ;;
   esac
@@ -427,6 +519,7 @@ main() {
   S="$SESSIONS/${STAMP}_${NAME}"
   mkdir -p "$S"
   echo $$ > "$S/pid"
+  [[ $CONTROL == 1 ]] && printf '@session\t%s\n' "$S" >&2
   {
     printf 'BASE=%q\n' "$BASE"
     printf 'KEEP=%q\nTRANSCRIBE=%q\nSPEAKERS=%q\nDENOISE=%q\nDIARIZE=%q\nNOTES=%q\nINPERSON=%q\n' "$KEEP" "$TRANSCRIBE" "$SPEAKERS" "$DENOISE" "$DIARIZE" "$NOTES" "$INPERSON"
@@ -440,6 +533,7 @@ main() {
   trap cleanup EXIT
 
   CAPTURE_ARGS=()
+  [[ $CONTROL == 1 ]] && CAPTURE_ARGS+=(--control)
   (( NOTES )) && CAPTURE_ARGS+=(--mic-only)
   (( INPERSON )) && CAPTURE_ARGS+=(--in-person)
   if (( LIVE && DIARIZE )) && [[ -x "$DIARIZE_PY" && -f "$EMB_MODEL" ]]; then
