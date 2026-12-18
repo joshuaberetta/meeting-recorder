@@ -15,7 +15,7 @@ import CoreMedia
 import Foundation
 import ScreenCaptureKit
 
-final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
+final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {  // state is guarded by its own queues (see below)
     let outDir: URL
     private var stream: SCStream?
     private let cfg = SCStreamConfiguration()
