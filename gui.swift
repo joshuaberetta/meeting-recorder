@@ -1583,9 +1583,6 @@ struct RecordingView: View {
             }
         }
         .overlay(alignment: .bottom) { Toast(meters: rec.meters) }
-        .toolbarBackground(K.navy, for: .windowToolbar)
-        .toolbarBackground(.visible, for: .windowToolbar)
-        .toolbarColorScheme(.dark, for: .windowToolbar)
     }
 }
 
@@ -1657,7 +1654,8 @@ private struct StatusBand: View {
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 14)
-        .background(K.navy)
+        // Not under the toolbar: there the navy would tint the glass sidebar too.
+        .background(K.navy, ignoresSafeAreaEdges: [])
     }
 
     private var features: String {
