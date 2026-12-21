@@ -17,6 +17,9 @@
 #   -S    with -t: split remote speakers into Them 1, Them 2, ... (slow: ~1 min per min of audio);
 #         with -l: live subtitles label them too (per chunk, rougher than the final transcript)
 #   -s N  same as -S but with a known number of remote speakers (more accurate)
+#        record-meeting --import [-n] [-S | -s N] [-r] [-o name] file...
+#                                              transcribe audio/video files you already have
+#                                              (--import -h for details)
 #        record-meeting --recover              finish interrupted recordings
 #        record-meeting --setup-diarization    install the optional speaker-separation add-on
 #        record-meeting --app                  build (if needed) and open the Meeting Recorder app
@@ -70,6 +73,7 @@ Options:
   -S    with -t: separate remote speakers (-s N if you know how many)
   -h    this help (--help for everything, incl. environment variables)
 
+  --import FILE...       transcribe audio files you already have (--import -h for options)
   --recover              finish recordings interrupted by a crash
   --setup-diarization    install the speaker-separation add-on
   --app                  open the Meeting Recorder app (a window instead of the terminal)
@@ -326,6 +330,93 @@ recover() {
   (( found )) || echo "No interrupted recordings." >&2
 }
 
+import_usage() {
+  cat <<EOF
+Transcribe audio or video files you already have (Voice Memos, a Zoom recording, a phone
+recording, ...). Each becomes a recording like the ones made here: <name>.m4a + <name>.txt.
+
+Usage: $(basename "$0") --import [-n] [-S | -s N] [-r] [-o name] file...
+
+  -n      save as notes (~/Recordings/Notes), no speaker labels
+  -S      tell the voices apart: Speaker 1, Speaker 2, ... (needs --setup-diarization; slow)
+  -s N    same, with a known number of speakers (more accurate)
+  -r      noise reduction (off by default for imported files)
+  -o NAME name for the recording (one file only; default: the file's name)
+
+The date is the file's recording date if it has one, else its modification date.
+The original file is left untouched.
+EOF
+}
+
+# --import: one recording per file, through the same finalize step as a live recording.
+import_audio() {
+  local NOTES=0 DIARIZE=0 SPEAKERS="" DENOISE=0 NAME="" opt OPTIND=1
+  while getopts "nSs:ro:h" opt; do
+    case $opt in
+      n) NOTES=1 ;;
+      S) DIARIZE=1 ;;
+      s) SPEAKERS="$OPTARG"; DIARIZE=1 ;;
+      r) DENOISE=1 ;;
+      o) NAME="$OPTARG" ;;
+      h) import_usage; return 0 ;;
+      *) import_usage >&2; return 2 ;;
+    esac
+  done
+  shift $((OPTIND - 1))
+  (( $# )) || { import_usage >&2; return 2; }
+  [[ -n "$NAME" && $# -gt 1 ]] && { echo "-o only works with one file." >&2; return 2; }
+  (( NOTES )) && { DIARIZE=0; SPEAKERS=""; }
+  command -v whisper-cli >/dev/null || { echo "whisper.cpp not found: brew install whisper.cpp" >&2; return 1; }
+  if (( DIARIZE )) && [[ ! -x "$DIARIZE_PY" ]]; then
+    echo "Note: speaker separation isn't installed (record-meeting --setup-diarization); the transcript won't say who spoke." >&2
+  fi
+  caffeinate -i -w $$ 2>/dev/null &
+  local f failed=0
+  for f in "$@"; do
+    import_one "$f" || failed=1
+  done
+  return $failed
+}
+
+import_one() {
+  local f="$1" name when epoch="" STAMP root BASE S n=2
+  [[ -f "$f" ]] || { echo "Not a file: $f" >&2; return 1; }
+  name="${NAME:-$(basename "${f%.*}")}"
+  name="${name//[\/ ]/-}"; while [[ "$name" == -* ]]; do name="${name#-}"; done
+  [[ -n "$name" ]] || name=imported
+  # When it was recorded: the file's creation_time tag (UTC), else its modification time.
+  when="$(ffprobe -v error -show_entries format_tags=creation_time -of default=nw=1:nk=1 "$f" 2>/dev/null | head -1)"
+  when="${when%%.*}"; when="${when%Z}"
+  [[ -n "$when" ]] && epoch="$(date -j -u -f '%Y-%m-%dT%H:%M:%S' "$when" +%s 2>/dev/null || true)"
+  [[ -n "$epoch" ]] || epoch="$(stat -f %m "$f")"
+  STAMP="$(date -r "$epoch" +%Y-%m-%d_%H%M%S)"
+  root="$OUT_ROOT"; (( NOTES )) && root="$NOTES_ROOT"
+  mkdir -p "$root" "$SESSIONS"
+  BASE="$root/${STAMP%??}_${name}"
+  [[ -e "$BASE.m4a" ]] && BASE="$root/${STAMP}_${name}"
+  while [[ -e "$BASE.m4a" ]]; do BASE="$root/${STAMP}_${name}-$n"; n=$((n + 1)); done
+  S="$(mktemp -d "$SESSIONS/${STAMP}_${name}.XXXXXX")"
+  echo $$ > "$S/pid"
+  [[ $CONTROL == 1 ]] && printf '@session\t%s\n' "$S" >&2
+  {
+    printf 'BASE=%q\n' "$BASE"
+    # One track with everyone on it: transcribed like an in-person meeting (Speaker 1, 2, ...
+    # with -S), or like notes with -n.
+    printf 'KEEP=0\nTRANSCRIBE=1\nSPEAKERS=%q\nDENOISE=%q\nDIARIZE=%q\nNOTES=%q\nINPERSON=%q\n' \
+      "$SPEAKERS" "$DENOISE" "$DIARIZE" "$NOTES" "$(( NOTES ? 0 : 1 ))"
+  } > "$S/session.env"
+  step "reading $(basename "$f")"
+  if ! "${FF[@]}" -i "$f" -map 0:a:0 -vn -c:a pcm_s16le "$S/mic.caf"; then
+    echo "Couldn't read audio from $f" >&2
+    rm -rf "$S"
+    return 1
+  fi
+  if ! finalize "$S"; then
+    echo "Transcribing $(basename "$f") failed. To retry, fix the issue and run: record-meeting --recover" >&2
+    return 1
+  fi
+}
+
 # Ask sidecar (ask.py): answers questions typed in the TUI from $S/live.txt. Sets ASK_PID.
 start_ask() {
   local S="$1" engine="${ASK_ENGINE:-${TOPICS_ENGINE:-bedrock}}"
@@ -453,6 +544,7 @@ release() {
 main() {
   case "${1:-}" in
     --recover) recover; exit ;;
+    --import) shift; import_audio "$@"; exit ;;
     --setup-diarization) setup_diarization; exit ;;
     --app) build_app && open "$APP"; exit ;;
     --build-app) build_app; exit ;;

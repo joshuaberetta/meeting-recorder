@@ -33,8 +33,15 @@ the one-time "Open Anyway" step macOS asks for with apps from outside the App St
   silent, or if the meeting audio stops.
 - **Afterwards**: every recording is in the sidebar. Play it back, read the transcript, subtitles,
   topics and questions, and click any time in the transcript to hear that moment.
+- **Import a file**: transcribe a recording you already have (Voice Memos, a Zoom or phone
+  recording, any audio or video file). Click **Import a file…**, press ⇧⌘I, or drop files on the
+  window; save it as a meeting or a note, optionally with speakers told apart.
+- **Notices calls**: when Zoom, Teams, Webex, Slack, FaceTime or a browser starts using the mic,
+  a notification offers to record it, and when the call app lets go of the mic it offers to stop
+  and save. Switch it off, or turn on Open at login, in Settings. (Idea and approach from
+  [Wemmick](https://github.com/JonathanGarro/wemmick); see [docs/ideas-from-wemmick.md](docs/ideas-from-wemmick.md).)
 - A red dot in the menu bar while it records, with Mute, Bookmark and Stop.
-- Keyboard: ⌘R start, ⌘. stop, ⇧⌘M mute, ⌘B bookmark, ⌘L ask Claude, ⌥⌘F search the subtitles.
+- Keyboard: ⌘R start, ⌘. stop, ⇧⌘M mute, ⌘B bookmark, ⌘L ask Claude, ⌥⌘F search the subtitles, ⇧⌘I import audio files.
 - **Settings** (⌘,): your Claude API key (kept in the macOS keychain), which Claude models to use,
   the transcription engine, and spelling fixes for names and jargon.
 
@@ -157,6 +164,22 @@ Two notes on getting good results:
   transcript: two people talking in one chunk get one label, and a voice can get a second number
   early in the meeting. The transcript is diarized again over the whole recording when you stop.
 
+### Importing recordings you already have
+
+`record-meeting --import file...` transcribes existing audio or video files (anything ffmpeg reads:
+`.m4a`, `.mp3`, `.wav`, a Zoom `.mp4`, …) into the same `<date>_<time>_<name>.m4a` + `.txt` as a
+recording made here, so they show up in the app too. The date is the file's recording date if it
+has one, otherwise its modification date; the name is the file's name unless you pass `-o name`.
+Everyone is on one track, so it's transcribed like an in-person meeting: without labels, or with
+`Speaker 1`, `Speaker 2`, … if you pass `-S` (or `-s N`). `-n` saves it as a note instead, and `-r`
+turns on noise reduction (off by default for imports). The original file isn't touched.
+
+```sh
+record-meeting --import ~/Downloads/client-kickoff.mp4
+record-meeting --import -s 3 -o offsite ~/Desktop/"New Recording 12.m4a"
+record-meeting --import -n *.m4a
+```
+
 ### Options
 
 | Flag | |
@@ -173,6 +196,7 @@ Two notes on getting good results:
 | `-N` | disable mic noise reduction |
 | `-S` | separate remote speakers: in the transcript with `-t` (slow, roughly real time), and in the live subtitles with `-l` |
 | `-s N` | like `-S` with a known number of remote speakers |
+| `--import file...` | transcribe existing audio / video files (`-n`, `-S`, `-s N`, `-r`, `-o name`; see above) |
 | `--recover` | finish recordings interrupted by a crash or kill |
 | `--setup-diarization` | install the speaker-separation add-on |
 

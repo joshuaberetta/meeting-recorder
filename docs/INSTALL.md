@@ -58,6 +58,13 @@ done. Then click **Check again**. That's it.
    Meeting Recorder see when you mute yourself in the call, and mute your track too. It's optional.
 4. The very first recording takes a minute or two longer to start, while the speech model downloads.
 
+Meeting Recorder can also notice when a call starts (Zoom, Teams, Meet in a browser and others)
+and offer to record it. macOS asks whether it may show **notifications**: click **Allow**. Then a
+notification with a **Record** button appears when a call app starts using the microphone, and
+one with **Stop and save** when the call ends. It only works while Meeting Recorder is open, so
+switch on **Open at login** in Settings if you'd like it always ready. Closing the window keeps
+it running.
+
 While recording you'll see two level meters: **Meeting audio** (what you hear) and **Your mic**.
 Check they both move when people talk. Click **Stop and save** (or press ⌘.) when you're done.
 Saving takes a minute or two. Your recordings are listed on the left, and the files are in the

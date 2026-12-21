@@ -8,7 +8,11 @@
 import AppKit
 import AVFoundation
 import Combine
+import CoreAudio
+import ServiceManagement
 import SwiftUI
+import UniformTypeIdentifiers
+import UserNotifications
 
 // MARK: - Entry
 
@@ -596,8 +600,13 @@ final class AppModel: ObservableObject {
     let rec = Recorder()
     let library = Library()
     let bus = Bus()
+    let calls = CallWatcher()
+    /// Reopens the window after it was closed (set by RootView, used when a notification is clicked).
+    var showWindow: (() -> Void)?
     @Published var selection: SidebarItem? = .record
     @Published var tool: ToolRun?
+    /// Audio files waiting for the import sheet (Import Audio Files… or dropped on the window).
+    @Published var importing: [URL]?
     @Published var draftName = ""
     @Published var options: Options {
         didSet {
@@ -614,7 +623,7 @@ final class AppModel: ObservableObject {
         Task {
             await env.load()
             library.refresh(env)
-            if Demo.active { Demo.stage(self) }
+            if Demo.active { Demo.stage(self) } else { calls.start(self) }
         }
     }
 
@@ -627,21 +636,281 @@ final class AppModel: ObservableObject {
         selection = .record
     }
 
-    func runTool(_ title: String, _ args: [String], executable: URL? = nil) {
+    /// Record the call an app just started (from the notification or the tile on the New
+    /// recording screen): the usual options, as an online call, named after the app unless a
+    /// name was typed.
+    func startCall(app: String) {
+        guard !rec.isActive else { return }
+        if draftName.trimmingCharacters(in: .whitespaces).isEmpty { draftName = "\(app) call" }
+        if options.mode != .call {
+            let saved = options
+            options.mode = .call
+            start()
+            options = saved     // keep the mode they chose for next time
+        } else {
+            start()
+        }
+    }
+
+    func runTool(_ title: String, _ args: [String], executable: URL? = nil, showResult: Bool = false) {
         guard tool == nil || tool?.running == false else { return }
         let t = ToolRun(title: title)
-        t.onFinish = { [weak self] in
+        t.onFinish = { [weak self, weak t] in
             guard let self else { return }
             self.library.refresh(self.env)
             self.env.checkTools()
+            if showResult, let base = t?.done.last { self.selection = .recording(base.path) }
         }
         tool = t
         t.start(script: executable ?? env.script, args: args, env: env.launchEnvironment())
     }
 
+    var toolBusy: Bool { tool?.running == true }
+
+    /// Files record-meeting --import can read: audio, or video with a soundtrack (Zoom's .mp4).
+    static func importable(_ url: URL) -> Bool {
+        guard url.isFileURL, let t = UTType(filenameExtension: url.pathExtension) else { return false }
+        return t.conforms(to: .audio) || t.conforms(to: .movie)
+    }
+
+    func pickImport() {
+        guard !toolBusy else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Import audio files"
+        panel.prompt = "Choose"
+        panel.message = "Pick recordings to transcribe: Voice Memos, a Zoom or phone recording, any audio or video file."
+        panel.allowedContentTypes = [.audio, .movie]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK, !panel.urls.isEmpty { importing = panel.urls }
+    }
+
+    /// Files dropped on the window. True if any of them can be imported.
+    func offerImport(_ urls: [URL]) -> Bool {
+        let ok = urls.filter(Self.importable)
+        guard !ok.isEmpty, !toolBusy, importing == nil else { return false }
+        importing = ok
+        return true
+    }
+
+    func runImport(_ files: [URL], _ o: ImportOptions, name: String) {
+        importing = nil
+        var args = ["--import"]
+        if o.notes { args.append("-n") }
+        if !o.notes && o.speakers { args += o.speakerCount > 0 ? ["-s", "\(o.speakerCount)"] : ["-S"] }
+        if o.denoise { args.append("-r") }
+        if files.count == 1, !name.isEmpty { args += ["-o", name] }
+        args.append("--")
+        args += files.map(\.path)
+        let what = files.count == 1 ? files[0].lastPathComponent : "\(files.count) files"
+        runTool("Transcribing \(what)", args, showResult: true)
+    }
+
     func show(_ base: URL) {
         library.refresh(env)
         selection = .recording(base.path)
+    }
+}
+
+// MARK: - Noticing calls (idea and approach from Wemmick, MIT: github.com/JonathanGarro/wemmick)
+
+/// Every 2 s, asks Core Audio which apps are taking microphone input. When a call app starts,
+/// it offers to record (a notification with a Record button, and a tile on the New recording
+/// screen). When that app stops while we're recording it, it offers to stop. It records nothing
+/// itself, and our own capture helper doesn't count (it has no bundle id).
+@MainActor
+final class CallWatcher: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
+    /// The call app using the mic right now, by display name (for the tile).
+    @Published private(set) var activeApp: String?
+    private weak var model: AppModel?
+    private var timer: Timer?
+    private var inCall: Set<String> = []      // bundle id prefixes using the mic at the last check
+    private var recordingFor: String?         // the call being recorded, to offer stopping when it ends
+    private var dismissed: Set<String> = []   // apps whose offer was closed in this call
+
+    static let enabledKey = "offerToRecordCalls"
+    private static let recordAction = "record", stopAction = "stop"
+    private static let offerCategory = "call-started", endedCategory = "call-ended"
+
+    /// Bundle id prefixes, so an app's helper processes count as the app.
+    private static let apps: [(prefix: String, name: String)] = [
+        ("us.zoom", "Zoom"), ("com.microsoft.teams", "Teams"), ("com.cisco.webex", "Webex"), ("Cisco-Systems.Spark", "Webex"),
+        ("com.tinyspeck.slackmacgap", "Slack"), ("com.apple.FaceTime", "FaceTime"), ("com.apple.avconferenced", "FaceTime"),
+        ("com.hnc.Discord", "Discord"), ("net.whatsapp.WhatsApp", "WhatsApp"), ("com.google.Chrome", "Chrome"),
+        ("com.apple.Safari", "Safari"), ("com.apple.WebKit", "Safari"), ("company.thebrowser", "Arc"),
+        ("org.mozilla.firefox", "Firefox"), ("com.microsoft.edgemac", "Edge"), ("com.brave.Browser", "Brave"),
+        ("com.vivaldi.Vivaldi", "Vivaldi"), ("com.operasoftware.Opera", "Opera"),
+    ]
+    private static let browsers: Set<String> = ["Chrome", "Safari", "Arc", "Firefox", "Edge", "Brave", "Vivaldi", "Opera"]
+
+    static var enabled: Bool { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
+
+    func start(_ model: AppModel) {
+        guard timer == nil, Bundle.main.bundleIdentifier != nil else { return }   // notifications need a bundle
+        self.model = model
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.setNotificationCategories([
+            UNNotificationCategory(identifier: Self.offerCategory,
+                                   actions: [UNNotificationAction(identifier: Self.recordAction, title: "Record", options: [.foreground])],
+                                   intentIdentifiers: []),
+            UNNotificationCategory(identifier: Self.endedCategory,
+                                   actions: [UNNotificationAction(identifier: Self.stopAction, title: "Stop and save")],
+                                   intentIdentifiers: []),
+        ])
+        if Self.enabled { center.requestAuthorization(options: [.alert, .sound]) { _, _ in } }
+        inCall = Self.appsUsingMic()      // a call already going when the app opens: shown, not announced
+        activeApp = inCall.first.map(Self.name)
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.check() }
+        }
+    }
+
+    /// Called when the setting is switched on, so macOS asks for notification permission then.
+    func enabledChanged() {
+        if Self.enabled { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in } }
+        else { clearNotifications() }
+    }
+
+    func dismissTile() {
+        if let a = inCall.first { dismissed.insert(a) }
+        activeApp = nil
+    }
+
+    private func check() {
+        guard let model else { return }
+        let now = Self.appsUsingMic()
+        let started = now.subtracting(inCall), ended = inCall.subtracting(now)
+        inCall = now
+        dismissed.formIntersection(now)
+        let recording = model.rec.isCapturing
+        // A recording started by hand during a call can be offered a stop when that call ends too.
+        if recording, recordingFor == nil { recordingFor = now.first }
+        activeApp = recording || !Self.enabled ? nil : now.subtracting(dismissed).first.map(Self.name)
+        guard Self.enabled else { return }
+        if let app = started.first, !recording, !model.rec.isActive {
+            recordingFor = app
+            notify(Self.offerCategory, title: Self.offerTitle(app),
+                   body: "Record it with Meeting Recorder? It uses your usual settings, as an online call.")
+        }
+        if let app = recordingFor, ended.contains(app) {
+            if recording {
+                notify(Self.endedCategory, title: "\(Self.name(app)) stopped using the microphone",
+                       body: "Has the call ended? Stop recording and save it.")
+            } else {
+                clearNotifications()     // the call ended without being recorded: the offer is stale
+            }
+            recordingFor = nil
+        }
+    }
+
+    static func offerTitle(_ prefix: String) -> String {
+        let n = name(prefix)
+        return browsers.contains(n) ? "A call is using the microphone in \(n)" : "\(n) is using the microphone"
+    }
+
+    private func notify(_ category: String, title: String, body: String) {
+        let c = UNMutableNotificationContent()
+        c.title = title
+        c.body = body
+        c.categoryIdentifier = category
+        // One at a time: a newer offer replaces the last one instead of stacking up.
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "meeting-recorder.call", content: c, trigger: nil))
+    }
+
+    private func clearNotifications() {
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["meeting-recorder.call"])
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async
+        -> UNNotificationPresentationOptions { [.banner, .sound] }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        let action = response.actionIdentifier
+        let category = response.notification.request.content.categoryIdentifier
+        await MainActor.run {
+            guard let model else { return }
+            switch (action, category) {
+            case (Self.recordAction, _), (UNNotificationDefaultActionIdentifier, Self.offerCategory):
+                // The button, or a click on the offer itself.
+                model.startCall(app: recordingFor.map(Self.name) ?? "call")
+                model.showWindow?()
+                NSApp.activate(ignoringOtherApps: true)
+            case (Self.stopAction, _):
+                model.rec.stop()
+            default:
+                model.showWindow?()
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+
+    // MARK: Core Audio's process list (macOS 14.2+)
+
+    static func name(_ prefix: String) -> String { apps.first { prefix.hasPrefix($0.prefix) }?.name ?? prefix }
+
+    private static func appsUsingMic() -> Set<String> {
+        var found: Set<String> = []
+        for p in processObjects() where runningInput(p) {
+            guard let id = bundleID(p), let app = apps.first(where: { id.hasPrefix($0.prefix) }) else { continue }
+            found.insert(app.prefix)
+        }
+        return found
+    }
+
+    private static func address(_ sel: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    }
+
+    private static func processObjects() -> [AudioObjectID] {
+        var a = address(kAudioHardwarePropertyProcessObjectList)
+        var size = UInt32(0)
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(system, &a, 0, nil, &size) == noErr, size > 0 else { return [] }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &a, 0, nil, &size, &ids) == noErr else { return [] }
+        return ids
+    }
+
+    private static func runningInput(_ p: AudioObjectID) -> Bool {
+        var a = address(kAudioProcessPropertyIsRunningInput)
+        var v = UInt32(0)
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(p, &a, 0, nil, &size, &v) == noErr && v != 0
+    }
+
+    private static func bundleID(_ p: AudioObjectID) -> String? {
+        var a = address(kAudioProcessPropertyBundleID)
+        var v: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(p, &a, 0, nil, &size, &v) == noErr, let v else { return nil }
+        return v.takeRetainedValue() as String
+    }
+}
+
+/// On the New recording screen while a call app is using the mic.
+struct CallTile: View {
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject var calls: CallWatcher
+    var body: some View {
+        if let app = calls.activeApp {
+            HStack(spacing: 14) {
+                IconChip(icon: "phone.fill", accent: K.tealAccent, size: 36)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(["Chrome", "Safari", "Arc", "Firefox", "Edge", "Brave", "Vivaldi", "Opera"].contains(app)
+                         ? "A call seems to be going on in \(app)" : "\(app) is using the microphone")
+                        .font(KFont.body(13, .semibold)).foregroundStyle(K.text)
+                    Text("Record it as an online call, with the options below.").font(KFont.body(12)).foregroundStyle(K.secondary)
+                }
+                Spacer()
+                Button { model.startCall(app: app) } label: { Label("Record this call", systemImage: "record.circle.fill") }
+                    .buttonStyle(KButton(.filled))
+                Button { calls.dismissTile() } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.plain).foregroundStyle(K.secondary).help("Not this call")
+            }
+            .tile(K.panel, padding: 16)
+            .transition(.opacity)
+        }
     }
 }
 
@@ -1094,6 +1363,8 @@ final class ToolRun: ObservableObject, Identifiable {
     @Published private(set) var lines: [String] = []
     @Published private(set) var running = true
     @Published private(set) var code: Int32?
+    /// Recordings it finished ("@done" lines), e.g. one per imported file.
+    private(set) var done: [URL] = []
     var onFinish: (() -> Void)?
     private var partial = ""
 
@@ -1136,6 +1407,7 @@ final class ToolRun: ObservableObject, Identifiable {
         while let nl = partial.firstIndex(of: "\n") {
             let line = String(partial[..<nl])
             partial = String(partial[partial.index(after: nl)...])
+            if line.hasPrefix("@done\t") { done.append(URL(fileURLWithPath: String(line.dropFirst(6)))) }
             let p = Self.pretty(line)
             if !p.trimmingCharacters(in: .whitespaces).isEmpty { lines.append(p) }
         }
@@ -1211,6 +1483,7 @@ struct RootView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var env: ShellEnv
+    @Environment(\.openWindow) private var openWindow
     @State private var filter = ""
 
     var body: some View {
@@ -1227,7 +1500,14 @@ struct RootView: View {
             }
             .background(K.canvas)
         }
-        .sheet(item: $model.tool) { ToolSheet(run: $0) }
+        // One sheet for both, so Import can hand straight over to the progress view.
+        .sheet(isPresented: Binding(get: { model.tool != nil || model.importing != nil },
+                                    set: { if !$0 { model.tool = nil; model.importing = nil } })) {
+            if let run = model.tool { ToolSheet(run: run) }
+            else if let files = model.importing { ImportSheet(files: files) }
+        }
+        .dropDestination(for: URL.self) { urls, _ -> Bool in model.offerImport(urls) }
+        .onAppear { model.showWindow = { [openWindow] in openWindow(id: "main") } }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             library.refresh(env)
         }
@@ -1355,6 +1635,7 @@ struct SetupView: View {
                 }
 
                 if env.ready && !env.missing.isEmpty { SetupNeeded() }
+                CallTile(calls: model.calls)
 
                 HStack(alignment: .top, spacing: 12) {
                     ForEach(Mode.allCases) { m in
@@ -1452,6 +1733,13 @@ struct SetupView: View {
                     .buttonStyle(KButton(.filled, large: true))
                     .keyboardShortcut(.defaultAction)
                     .disabled(!env.ready || !env.scriptExists || !env.missing.isEmpty)
+
+                    Button { model.pickImport() } label: {
+                        Label("Import a file…", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(KButton(.light, large: true))
+                    .help("Transcribe a recording you already have. You can also drop audio files on this window.")
+                    .disabled(!env.ready || !env.scriptExists || !env.missing.isEmpty || model.toolBusy)
 
                     if !env.ready {
                         HStack(spacing: 8) {
@@ -2557,6 +2845,103 @@ private struct StampedText: View {
 
 // MARK: - Sheets, settings, menus
 
+// MARK: - Importing audio files (record-meeting --import)
+
+struct ImportOptions: Codable, Equatable {
+    var notes = false
+    var speakers = false
+    var speakerCount = 0      // 0 = work it out
+    var denoise = false
+}
+
+struct ImportSheet: View {
+    let files: [URL]
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var env: ShellEnv
+    @State private var o: ImportOptions = UserDefaults.standard.data(forKey: "importOptions")
+        .flatMap { try? JSONDecoder().decode(ImportOptions.self, from: $0) } ?? ImportOptions()
+    @State private var name = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 6) {
+                Eyebrow("Import")
+                Text(files.count == 1 ? "Transcribe this recording" : "Transcribe \(files.count) recordings")
+                    .font(KFont.title(22)).foregroundStyle(K.text)
+                Text("Each file is copied into your recordings and transcribed on this Mac. The original stays where it is.")
+                    .font(KFont.body(12)).foregroundStyle(K.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+
+            if files.count == 1 {
+                VStack(alignment: .leading, spacing: 6) {
+                    Kicker("Name")
+                    TextField("", text: $name, prompt: Text(files[0].deletingPathExtension().lastPathComponent))
+                        .textFieldStyle(.plain).font(KFont.body(14)).padding(10)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(K.tile))
+                }
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(files, id: \.self) { f in
+                            Label(f.lastPathComponent, systemImage: "waveform").font(KFont.body(12)).foregroundStyle(K.text)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 96)
+                .tile(padding: 12)
+            }
+
+            Picker("Save as", selection: $o.notes) {
+                Text("Meeting").tag(false)
+                Text("Note").tag(true)
+            }
+            .pickerStyle(.segmented).fixedSize()
+
+            VStack(spacing: 10) {
+                ToggleTile(icon: "person.2.wave.2.fill", accent: K.cinnamon, title: "Tell speakers apart",
+                           detail: o.notes ? "Not used for notes." : "Label the voices Speaker 1, Speaker 2, … Takes about as long as the recording.",
+                           isOn: o.notes ? .constant(false) : $o.speakers, locked: o.notes) {
+                    if o.speakers && !o.notes {
+                        HStack(spacing: 10) {
+                            Picker("People", selection: $o.speakerCount) {
+                                Text("Work it out").tag(0)
+                                ForEach(2...10, id: \.self) { Text("\($0) people").tag($0) }
+                            }
+                            .labelsHidden().fixedSize()
+                            if !env.diarizationInstalled {
+                                Text("Needs the speaker add-on").font(KFont.body(11)).foregroundStyle(K.warnText)
+                                Button("Install") { model.importing = nil; model.runTool("Installing speaker separation", ["--setup-diarization"]) }
+                                    .buttonStyle(KButton(.light))
+                            }
+                        }
+                    }
+                }
+                ToggleTile(icon: "wand.and.stars", accent: K.sky, title: "Noise reduction",
+                           detail: "Clean up background hiss and hum first. Leave off for recordings that already sound clean.",
+                           isOn: $o.denoise)
+            }
+
+            Spacer(minLength: 0)
+            HStack {
+                Spacer()
+                Button("Cancel") { model.importing = nil }.buttonStyle(KButton(.light)).keyboardShortcut(.cancelAction)
+                Button("Transcribe") {
+                    if let data = try? JSONEncoder().encode(o) { UserDefaults.standard.set(data, forKey: "importOptions") }
+                    var n = name.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "/", with: "-")
+                    while n.hasPrefix("-") { n.removeFirst() }
+                    model.runImport(files, o, name: n)
+                }
+                .buttonStyle(KButton(.filled)).keyboardShortcut(.defaultAction)
+                .disabled(!env.ready || !env.scriptExists || !env.missing.isEmpty)
+            }
+        }
+        .padding(24)
+        .frame(width: 560)
+        .frame(minHeight: 440)
+    }
+}
+
 struct ToolSheet: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var run: ToolRun
@@ -2598,6 +2983,9 @@ struct SettingsView: View {
     @AppStorage("transcribeEngine") private var transcribeEngine = ""
     @AppStorage("awsProfile") private var awsProfile = ""
     @AppStorage("keepFillers") private var keepFillers = false
+    @AppStorage(CallWatcher.enabledKey) private var offerToRecord = true
+    @State private var openAtLogin = SMAppService.mainApp.status == .enabled
+    @State private var loginError = ""
     @State private var apiKey = ""
     @State private var keyVersion = 0
 
@@ -2647,6 +3035,18 @@ struct SettingsView: View {
                 Toggle("Keep “um” and “uh”", isOn: $keepFillers)
                 Button("Edit spelling fixes (names, jargon)…") { openVocab() }
             }
+            Section {
+                Toggle("Offer to record when a call starts", isOn: $offerToRecord)
+                    .onChange(of: offerToRecord) { AppModel.shared.calls.enabledChanged() }
+                Toggle("Open at login", isOn: $openAtLogin)
+                    .onChange(of: openAtLogin) { setOpenAtLogin(openAtLogin) }
+                if !loginError.isEmpty { Text(loginError).font(.caption).foregroundStyle(K.warnText) }
+            } header: {
+                Text("Calls")
+            } footer: {
+                Text("When Zoom, Teams, Webex, Slack, FaceTime or a browser starts using the microphone, a notification asks whether to record. Meeting Recorder has to be open to notice, so Open at login helps. Closing the window keeps it running.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Files") {
                 LabeledContent("Meetings", value: tilde(env.recordingsDir.path))
                 LabeledContent("Notes", value: tilde(env.notesDir.path))
@@ -2657,6 +3057,16 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 560)
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func setOpenAtLogin(_ on: Bool) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            loginError = ""
+        } catch {
+            loginError = "Couldn't change this: \(error.localizedDescription). Move Meeting Recorder to Applications and try again."
+            openAtLogin = SMAppService.mainApp.status == .enabled
+        }
     }
 
     private func tilde(_ p: String) -> String { p.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
@@ -2698,6 +3108,9 @@ struct RecordingCommands: Commands {
             Button("Restart Audio Capture") { rec.send("restart") }
                 .disabled(rec.phase != .recording)
             Divider()
+            Button("Import Audio Files…") { model.pickImport() }
+                .keyboardShortcut("i", modifiers: [.command, .shift])
+                .disabled(model.toolBusy)
             Button("Recover Interrupted Recordings…") { model.runTool("Recovering interrupted recordings", ["--recover"]) }
             Button("Install Speaker Separation…") { model.runTool("Installing speaker separation", ["--setup-diarization"]) }
             Button("Show Recordings in Finder") { NSWorkspace.shared.open(model.env.recordingsDir) }
@@ -2835,6 +3248,9 @@ enum Demo {
         switch view {
         case "recording": m.rec.loadDemo(done: false, dir: dir)
         case "saved": m.rec.loadDemo(done: true, dir: dir)
+        case "import":
+            m.draftName = "product weekly"
+            m.importing = [URL(fileURLWithPath: NSHomeDirectory() + "/Downloads/Zoom recording, client kickoff.mp4")]
         case "library":
             if let item = m.library.items.first(where: { $0.title == "product weekly" }) { m.selection = .recording(item.id) }
         default: m.draftName = "product weekly"
