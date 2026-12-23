@@ -371,17 +371,35 @@ import_audio() {
     echo "Note: speaker separation isn't installed (record-meeting --setup-diarization); the transcript won't say who spoke." >&2
   fi
   caffeinate -i -w $$ 2>/dev/null &
-  local f failed=0
+  local f failed=0 READING="" IMPORTING=""
+  # ffmpeg exits normally on Ctrl-C, so without this the loop would carry on with the next file.
+  trap import_interrupted INT
   for f in "$@"; do
     import_one "$f" || failed=1
   done
   return $failed
 }
 
+# Ctrl-C during --import: a half-read file is dropped (the original is still there, and --recover
+# would save it cut short); once it's fully read, the session is kept for --recover.
+import_interrupted() {
+  trap - INT
+  echo >&2
+  if [[ -n "$READING" ]]; then
+    rm -rf "$READING"
+    echo "Import stopped." >&2
+  elif [[ -n "$IMPORTING" && -d "$IMPORTING" ]]; then
+    echo "Import stopped. To finish this file, run: record-meeting --recover" >&2
+  else
+    echo "Import stopped." >&2
+  fi
+  exit 130
+}
+
 import_one() {
   local f="$1" name when epoch="" STAMP root BASE S n=2
   [[ -f "$f" ]] || { echo "Not a file: $f" >&2; return 1; }
-  name="${NAME:-$(basename "${f%.*}")}"
+  name="$(basename "$f")"; name="${NAME:-${name%.*}}"
   name="${name//[\/ ]/-}"; while [[ "$name" == -* ]]; do name="${name#-}"; done
   [[ -n "$name" ]] || name=imported
   # When it was recorded: the file's creation_time tag (UTC), else its modification time.
@@ -396,6 +414,7 @@ import_one() {
   [[ -e "$BASE.m4a" ]] && BASE="$root/${STAMP}_${name}"
   while [[ -e "$BASE.m4a" ]]; do BASE="$root/${STAMP}_${name}-$n"; n=$((n + 1)); done
   S="$(mktemp -d "$SESSIONS/${STAMP}_${name}.XXXXXX")"
+  READING="$S"; IMPORTING="$S"
   echo $$ > "$S/pid"
   [[ $CONTROL == 1 ]] && printf '@session\t%s\n' "$S" >&2
   {
@@ -409,8 +428,10 @@ import_one() {
   if ! "${FF[@]}" -i "$f" -map 0:a:0 -vn -c:a pcm_s16le "$S/mic.caf"; then
     echo "Couldn't read audio from $f" >&2
     rm -rf "$S"
+    READING=""
     return 1
   fi
+  READING=""
   if ! finalize "$S"; then
     echo "Transcribing $(basename "$f") failed. To retry, fix the issue and run: record-meeting --recover" >&2
     return 1
