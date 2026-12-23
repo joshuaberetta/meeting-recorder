@@ -652,20 +652,33 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// The command that's running. Held here as well as in `tool`, so that hiding its sheet
+    /// (which clears `tool`) doesn't drop it before it finishes.
+    private var activeTool: ToolRun?
+
     func runTool(_ title: String, _ args: [String], executable: URL? = nil, showResult: Bool = false) {
-        guard tool == nil || tool?.running == false else { return }
+        if showRunningTool() { return }   // one at a time
         let t = ToolRun(title: title)
         t.onFinish = { [weak self, weak t] in
             guard let self else { return }
+            if self.activeTool === t { self.activeTool = nil }
             self.library.refresh(self.env)
             self.env.checkTools()
             if showResult, let base = t?.done.last { self.selection = .recording(base.path) }
         }
+        activeTool = t
         tool = t
         t.start(script: executable ?? env.script, args: args, env: env.launchEnvironment())
     }
 
     var toolBusy: Bool { tool?.running == true }
+
+    /// If a command is still running behind a hidden sheet, show it again. True if there was one.
+    private func showRunningTool() -> Bool {
+        guard let current = activeTool, current.running else { return false }
+        tool = current
+        return true
+    }
 
     /// Files record-meeting --import can read: audio, or video with a soundtrack (Zoom's .mp4).
     static func importable(_ url: URL) -> Bool {
@@ -674,7 +687,7 @@ final class AppModel: ObservableObject {
     }
 
     func pickImport() {
-        guard !toolBusy else { return }
+        guard !toolBusy, !showRunningTool() else { return }
         let panel = NSOpenPanel()
         panel.title = "Import audio files"
         panel.prompt = "Choose"
@@ -688,7 +701,7 @@ final class AppModel: ObservableObject {
     /// Files dropped on the window. True if any of them can be imported.
     func offerImport(_ urls: [URL]) -> Bool {
         let ok = urls.filter(Self.importable)
-        guard !ok.isEmpty, !toolBusy, importing == nil else { return false }
+        guard !ok.isEmpty, !toolBusy, importing == nil, !showRunningTool() else { return false }
         importing = ok
         return true
     }
@@ -2195,7 +2208,7 @@ func highlighted(_ text: String, _ query: String) -> AttributedString {
 private struct SubtitlesTile: View {
     @EnvironmentObject private var rec: Recorder
     @EnvironmentObject private var bus: Bus
-    @ObservedObject var meters: Meters
+    let meters: Meters   // only passed on to LiveStatusText: observing it here would redraw every subtitle 10x a second
     @State private var query = ""
     @State private var match = 0          // index into matches
     @State private var following = true
@@ -2494,7 +2507,7 @@ private struct AskRow: View {
 private struct BookmarksTile: View {
     @EnvironmentObject private var rec: Recorder
     @EnvironmentObject private var bus: Bus
-    @ObservedObject var meters: Meters
+    let meters: Meters
     var grows = false
     @State private var draftMs: Int?
     @State private var note = ""
