@@ -761,6 +761,21 @@ main() {
   BASE="$root/${STAMP%??}_${NAME}"
   [[ -e "$BASE.m4a" ]] && BASE="$root/${STAMP}_${NAME}"   # two recordings in the same minute
   S="$SESSIONS/${STAMP}_${NAME}"
+  SERVER_PID="" TOPICS_PID="" LLM_PID="" ASK_PID=""
+  cleanup() {
+    local p
+    for p in $SERVER_PID $TOPICS_PID $LLM_PID $ASK_PID; do kill "$p" 2>/dev/null || true; done
+  }
+  trap cleanup EXIT
+  # Interrupted while still setting up (Ctrl-C, or Cancel in the app): nothing is recorded yet,
+  # so don't leave an empty session behind for --recover to trip over.
+  cancel_setup() {
+    cleanup
+    if ! ls "$S"/*.caf >/dev/null 2>&1; then rm -rf "$S"; fi
+    echo "Cancelled." >&2
+    exit 130
+  }
+  trap cancel_setup INT
   mkdir -p "$S"
   echo $$ > "$S/pid"
   [[ $CONTROL == 1 ]] && printf '@session\t%s\n' "$S" >&2
@@ -768,13 +783,6 @@ main() {
     printf 'BASE=%q\n' "$BASE"
     printf 'KEEP=%q\nTRANSCRIBE=%q\nSPEAKERS=%q\nDENOISE=%q\nDIARIZE=%q\nNOTES=%q\nINPERSON=%q\n' "$KEEP" "$TRANSCRIBE" "$SPEAKERS" "$DENOISE" "$DIARIZE" "$NOTES" "$INPERSON"
   } > "$S/session.env"
-
-  SERVER_PID="" TOPICS_PID="" LLM_PID="" ASK_PID=""
-  cleanup() {
-    local p
-    for p in $SERVER_PID $TOPICS_PID $LLM_PID $ASK_PID; do kill "$p" 2>/dev/null || true; done
-  }
-  trap cleanup EXIT
 
   CAPTURE_ARGS=()
   [[ $CONTROL == 1 ]] && CAPTURE_ARGS+=(--control)
@@ -808,6 +816,7 @@ main() {
   trap ':' INT
   # Keep the Mac from idle-sleeping mid-meeting; exits with this script.
   caffeinate -i -w $$ 2>/dev/null &
+  [[ $CONTROL == 1 ]] && printf '@capture\n' >&2
   "$BIN" ${CAPTURE_ARGS[@]+"${CAPTURE_ARGS[@]}"} "$S" || true
   cleanup; SERVER_PID="" TOPICS_PID="" LLM_PID="" ASK_PID=""
 
@@ -825,5 +834,13 @@ main() {
     exit 1
   fi
 }
+
+# Run from the app, become a process group of our own, so that Cancel during setup can interrupt
+# this script together with whatever it's waiting on (a download, a compile), as Ctrl-C does in
+# a terminal.
+if [[ $CONTROL == 1 && -z "${MEETING_OWN_GROUP:-}" && -x /usr/bin/perl ]]; then
+  export MEETING_OWN_GROUP=1
+  exec /usr/bin/perl -e 'setpgrp(0, 0); exec { $ARGV[0] } @ARGV or exit 127' "$0" "$@"
+fi
 
 main "$@"; exit $?
