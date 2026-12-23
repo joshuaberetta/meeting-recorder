@@ -14,7 +14,7 @@
 #   -m    start with the mic muted (toggle with x)
 #   -M    don't sync the recorder's mute with Zoom / Teams / Meet
 #   -N    no noise reduction on the mic track (on by default)
-#   -S    with -t: split remote speakers into Them 1, Them 2, ... (slow: ~1 min per min of audio);
+#   -S    with -t: split remote speakers into Them 1, Them 2, ... (takes a while on long meetings);
 #         with -l: live subtitles label them too (per chunk, rougher than the final transcript)
 #   -s N  same as -S but with a known number of remote speakers (more accurate)
 #        record-meeting --import [-n] [-S | -s N] [-r] [-o name] file...
@@ -34,6 +34,9 @@
 #      WHISPER_LANG (default auto), WHISPER_MODEL (default large-v3-turbo-q5_0),
 #      WHISPER_LIVE_MODEL (default small-q5_1), PARAKEET_MODEL (default parakeet-tdt-0.6b-v3-q8_0),
 #      WHISPER_MODELS_DIR
+#      MEETING_PARALLEL=0 transcribe one track at a time (default: both tracks and speaker
+#                         separation at once), MEETING_THREADS threads for speaker separation
+#                         (default: the performance cores, up to 8)
 #      TOPICS_ENGINE      bedrock (default; Claude on Amazon Bedrock via AWS_PROFILE / aws sso login),
 #                         anthropic (Claude API with ANTHROPIC_API_KEY) or local (llama-server)
 #      TOPICS_MODEL       haiku (default), sonnet, or a model id
@@ -103,7 +106,11 @@ VOCAB_FILE="$HOME/.config/meeting-recorder/vocab.txt"
 DIARIZE_HOME="$HOME/.local/share/meeting-recorder"
 DIARIZE_PY="$DIARIZE_HOME/venv/bin/python"
 SEG_MODEL="$DIARIZE_HOME/models/sherpa-onnx-pyannote-segmentation-3-0/model.onnx"
-EMB_MODEL="$DIARIZE_HOME/models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
+# Voice model that tells speakers apart. EMB_MODEL_OLD is the one installs before 0.3 have; it's
+# used if the current one can't be downloaded. (diarize.py picks its clustering threshold by the
+# model's file name.)
+EMB_MODEL="$DIARIZE_HOME/models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"
+EMB_MODEL_OLD="$DIARIZE_HOME/models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
 # -nostdin: ffmpeg otherwise reads keys from the terminal, and a stray "q" (the recorder's stop
 # key) ends the encode early with exit status 0, so a truncated file would pass as finished.
 FF=(ffmpeg -nostdin -hide_banner -loglevel error -y)
@@ -149,6 +156,27 @@ vocab_prompt() {
   [[ -n "$terms" ]] && echo "Glossary: $terms."
 }
 
+# Download the voice model if it's missing. Returns non-zero if it still isn't there.
+fetch_emb_model() {
+  [[ -f "$EMB_MODEL" ]] && return 0
+  mkdir -p "$DIARIZE_HOME/models"
+  echo "Downloading speaker voice model (about 30 MB, once)..." >&2
+  curl -fL --progress-bar --retry 2 -o "$EMB_MODEL.part" \
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/$(basename "$EMB_MODEL")" &&
+    mv "$EMB_MODEL.part" "$EMB_MODEL"
+}
+
+# Before speaker separation runs: get the current voice model if this install predates it, and
+# fall back to the old one if that fails (offline).
+ensure_emb_model() {
+  [[ -x "$DIARIZE_PY" ]] || return 0
+  fetch_emb_model && return 0
+  if [[ -f "$EMB_MODEL_OLD" ]]; then
+    echo "  couldn't download the newer voice model; using the older one this time" >&2
+    EMB_MODEL="$EMB_MODEL_OLD"
+  fi
+}
+
 setup_diarization() {
   command -v uv >/dev/null || { echo "needs uv: brew install uv" >&2; exit 1; }
   mkdir -p "$DIARIZE_HOME/models"
@@ -161,11 +189,7 @@ setup_diarization() {
     curl -fL --progress-bar "$rel/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2" \
       | tar xj -C "$DIARIZE_HOME/models"
   fi
-  if [[ ! -f "$EMB_MODEL" ]]; then
-    echo "Downloading speaker embedding model..." >&2
-    curl -fL --progress-bar -o "$EMB_MODEL.part" \
-      "$rel/speaker-recongition-models/$(basename "$EMB_MODEL")" && mv "$EMB_MODEL.part" "$EMB_MODEL"
-  fi
+  fetch_emb_model
   echo "Speaker separation ready. Use -tS (or -t -s N) to label Them 1, Them 2, ..." >&2
 }
 
@@ -181,60 +205,164 @@ build_worker() {
     -lparakeet -lggml -lggml-base -Wl,-rpath,"$W/lib" -Wl,-rpath,"$G/lib" -o "$WORKER"
 }
 
-# Speech-to-CSV for one 16 kHz wav with the selected engine: <wav> <out-prefix>
-asr() {
-  local wav="$1" out="$2"
+# Threads for CPU-bound work (speaker separation): one per performance core, at most 8.
+# Speech recognition runs on the GPU, where whisper.cpp's 4 threads are plenty.
+cpu_threads() {
+  local n="${MEETING_THREADS:-}"
+  if [[ ! "$n" =~ ^[1-9][0-9]*$ ]]; then
+    n="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || sysctl -n hw.physicalcpu 2>/dev/null || echo 4)"
+    [[ "$n" =~ ^[1-9][0-9]*$ ]] || n=4
+    (( n > 8 )) && n=8
+  fi
+  echo "$n"
+}
+
+# Background jobs for the transcription steps that run side by side (both tracks, and speaker
+# separation). Background jobs ignore Ctrl-C, so they're stopped explicitly with stop_jobs.
+JOB_PIDS=()
+CHILD=""
+# run CMD...: run a command so that a TERM to this job stops it too. bash only handles signals
+# between commands, so the command goes in the background and we wait for it.
+run() {
+  local rc=0
+  "$@" & CHILD=$!
+  wait "$CHILD" || rc=$?
+  CHILD=""
+  return $rc
+}
+# job CMD...: start a shell function or command as a background job; its pid is in $!.
+job() {
+  ( trap '[[ -n "$CHILD" ]] && kill "$CHILD" 2>/dev/null; exit 143' TERM; "$@" ) &
+  JOB_PIDS+=($!)
+}
+stop_jobs() {
+  local p
+  for p in ${JOB_PIDS[@]+"${JOB_PIDS[@]}"}; do kill "$p" 2>/dev/null || true; done
+  for p in ${JOB_PIDS[@]+"${JOB_PIDS[@]}"}; do wait "$p" 2>/dev/null || true; done
+  JOB_PIDS=()
+}
+
+# Download the models and build the worker the selected engine needs, before any job starts
+# (two jobs downloading or compiling the same file at once would corrupt it).
+asr_prepare() {
   [[ -f "$VAD_MODEL" ]] || model_path silero-v5.1.2 >/dev/null
   if [[ "$ENGINE" == whisper ]]; then
-    local model prompt=""
-    model="$(model_path "$FINAL_MODEL")"
-    [[ "${WHISPER_USE_VOCAB:-0}" == 1 ]] && prompt="$(vocab_prompt)"
-    whisper-cli -m "$model" -f "$wav" -l "$LANG_OPT" -t 4 -ocsv -of "$out" -np \
-      --vad -vm "$VAD_MODEL" -vt 0.35 ${prompt:+--prompt "$prompt"} >/dev/null 2>"$out.log"
+    ASR_MODEL="$(model_path "$FINAL_MODEL")"
+    ASR_PROMPT=""
+    [[ "${WHISPER_USE_VOCAB:-0}" == 1 ]] && ASR_PROMPT="$(vocab_prompt)"
   else
-    local model
-    model="$(model_path "$PARAKEET_MODEL")"
+    ASR_MODEL="$(model_path "$PARAKEET_MODEL")"
     build_worker || return 1
+  fi
+  [[ -f "$VAD_MODEL" && -f "$ASR_MODEL" ]]
+}
+
+# Speech-to-CSV for one 16 kHz wav with the selected engine: <wav> <out-prefix>
+# (after asr_prepare; safe to run for several tracks at once)
+asr() {
+  local wav="$1" out="$2"
+  if [[ "$ENGINE" == whisper ]]; then
+    run whisper-cli -m "$ASR_MODEL" -f "$wav" -l "$LANG_OPT" -t 4 -ocsv -of "$out" -np \
+      --vad -vm "$VAD_MODEL" -vt 0.35 ${ASR_PROMPT:+--prompt "$ASR_PROMPT"} >/dev/null 2>"$out.log"
+  else
     # Low VAD threshold + the worker keeping short gaps, so quiet speech isn't skipped.
-    whisper-vad-speech-segments -vm "$VAD_MODEL" -vt 0.35 -vmsd 30 -f "$wav" >"$out.vad" 2>"$out.log" &&
-      "$WORKER" batch "$model" "$wav" "$out.vad" "$out.csv" 2>>"$out.log"
+    run whisper-vad-speech-segments -vm "$VAD_MODEL" -vt 0.35 -vmsd 30 -f "$wav" >"$out.vad" 2>"$out.log" &&
+      run "$WORKER" batch "$ASR_MODEL" "$wav" "$out.vad" "$out.csv" 2>>"$out.log"
   fi
 }
 
 # Transcribe a session's tracks into $BASE.txt. Returns non-zero on failure.
+# Both tracks are recognized at the same time, and speaker separation runs alongside them
+# (MEETING_PARALLEL=0 does one thing at a time, for Macs short on memory).
 transcribe() {
-  local S="$1" csv_args=() ok=0
+  local S="$1" csv_args=() sides=() pids=() side pid i rc parallel="${MEETING_PARALLEL:-1}"
+  JOB_PIDS=()
   for side in system mic; do
-    local src="$S/$side.caf" off=$sys_ms label=Them
-    [[ -f "$src" ]] || continue
-    local fx=""
-    [[ $side == mic ]] && { off=$mic_ms; label=You; fx="$MIC_FX"; }
-    (( INPERSON )) && label="the room"
-    step "transcribing $label ($side audio)"
-    "${FF[@]}" -i "$src" -af "adelay=${off}:all=1${fx}" -ar 16000 -ac 1 -c:a pcm_s16le "$S/$side.wav" || return 1
-    if asr "$S/$side.wav" "$S/$side"; then
-      if (( INPERSON )); then csv_args+=(--them "$S/mic.csv" --them-label Speaker)
-      elif [[ $side == mic ]]; then csv_args+=(--you "$S/mic.csv")
-      else csv_args+=(--them "$S/system.csv"); fi
-      ok=1
-    else
-      echo "  $ENGINE failed for $side:" >&2; tail -5 "$S/$side.log" >&2
-      return 1
-    fi
+    [[ -f "$S/$side.caf" ]] && sides+=("$side")
   done
-  (( ok )) || return 1
-  local dside=system; (( INPERSON )) && dside=mic
+  (( ${#sides[@]} )) || return 1
+  asr_prepare || { echo "  couldn't set up $ENGINE" >&2; return 1; }
+
+  # 16 kHz mono copies on the shared timeline, for the recognizer and the speaker model.
+  step "preparing audio"
+  for side in "${sides[@]}"; do
+    local off=$sys_ms fx=""
+    [[ $side == mic ]] && { off=$mic_ms; fx="$MIC_FX"; }
+    job run "${FF[@]}" -i "$S/$side.caf" -af "adelay=${off}:all=1${fx}" -ar 16000 -ac 1 -c:a pcm_s16le "$S/$side.wav"
+    pids+=($!)
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || { stop_jobs; return 1; }
+  done
+  JOB_PIDS=()
+
+  # Speaker separation only needs the audio, so it starts now and runs next to the recognizer.
+  local dside=system dpid="" drc="" who
+  (( DIARIZE )) && ensure_emb_model
+  (( INPERSON )) && dside=mic
+  who="$( (( INPERSON )) && echo speakers || echo remote speakers)"
   if (( DIARIZE )) && [[ ! -x "$DIARIZE_PY" ]]; then
     echo "  speaker separation not installed: record-meeting --setup-diarization" >&2
   elif (( DIARIZE )) && [[ -f "$SEG_MODEL" && -f "$EMB_MODEL" && -f "$S/$dside.wav" ]]; then
-    step "separating $( (( INPERSON )) && echo speakers || echo remote speakers)"
-    if "$DIARIZE_PY" "$DIR/diarize.py" "$S/$dside.wav" "$SEG_MODEL" "$EMB_MODEL" "$S/speakers.csv" \
-         "${SPEAKERS:-}" 2>"$S/diarize.log"; then
+    step "separating $who"
+    job run "$DIARIZE_PY" "$DIR/diarize.py" "$S/$dside.wav" "$SEG_MODEL" "$EMB_MODEL" "$S/speakers.csv" \
+      "${SPEAKERS:-}" "$(cpu_threads)" 2>"$S/diarize.log"
+    dpid=$!
+    if [[ "$parallel" != 1 ]]; then
+      drc=0; wait "$dpid" || drc=$?
+      # Still running means the wait itself was interrupted (Ctrl-C), not that the step failed.
+      if kill -0 "$dpid" 2>/dev/null; then stop_jobs; return 1; fi
+    fi
+  elif (( DIARIZE )); then
+    echo "  speaker separation models are missing: record-meeting --setup-diarization" >&2
+  fi
+
+  pids=()
+  local rcs=()
+  for side in "${sides[@]}"; do
+    local label=Them
+    [[ $side == mic ]] && label=You
+    (( INPERSON )) && label="the room"
+    step "transcribing $label ($side audio)"
+    job asr "$S/$side.wav" "$S/$side"
+    pids+=($!)
+    [[ "$parallel" == 1 ]] && continue
+    rc=0; wait "$!" || rc=$?
+    rcs+=("$rc")
+    (( rc )) && break
+  done
+  if [[ "$parallel" == 1 ]]; then
+    for pid in "${pids[@]}"; do
+      rc=0; wait "$pid" || rc=$?
+      rcs+=("$rc")
+      (( rc )) && break
+    done
+  fi
+  i=0
+  for rc in "${rcs[@]}"; do
+    side="${sides[$i]}"; pid="${pids[$i]}"; i=$((i + 1))
+    if (( rc )); then
+      kill -0 "$pid" 2>/dev/null || { echo "  $ENGINE failed for $side:" >&2; tail -5 "$S/$side.log" >&2; }
+      stop_jobs
+      return 1
+    fi
+    if (( INPERSON )); then csv_args+=(--them "$S/mic.csv" --them-label Speaker)
+    elif [[ $side == mic ]]; then csv_args+=(--you "$S/mic.csv")
+    else csv_args+=(--them "$S/system.csv"); fi
+  done
+
+  if [[ -n "$dpid" ]]; then
+    if [[ -z "$drc" ]]; then drc=0; wait "$dpid" || drc=$?; fi
+    if (( drc == 0 )) && [[ -s "$S/speakers.csv" ]]; then
       csv_args+=(--speakers "$S/speakers.csv")
+    elif kill -0 "$dpid" 2>/dev/null; then
+      stop_jobs
+      return 1
     else
       echo "  speaker separation failed (no per-speaker labels):" >&2; tail -3 "$S/diarize.log" >&2
     fi
   fi
+  JOB_PIDS=()
   local extra=()
   [[ "${KEEP_FILLERS:-0}" == 1 ]] && extra+=(--keep-fillers)
   (( NOTES )) && extra+=(--no-labels)
@@ -318,6 +446,8 @@ finalize() {
 
 recover() {
   local found=0
+  # Ctrl-C: stop the transcription jobs too (they'd carry on in the background otherwise).
+  trap 'stop_jobs; echo >&2; echo "Stopped. Raw audio is kept; run --recover again to finish." >&2; exit 130' INT
   for S in "$SESSIONS"/*/; do
     [[ -f "$S/session.env" ]] || continue
     if [[ -f "$S/pid" ]] && kill -0 "$(cat "$S/pid")" 2>/dev/null; then
@@ -371,17 +501,36 @@ import_audio() {
     echo "Note: speaker separation isn't installed (record-meeting --setup-diarization); the transcript won't say who spoke." >&2
   fi
   caffeinate -i -w $$ 2>/dev/null &
-  local f failed=0
+  local f failed=0 READING="" IMPORTING=""
+  # ffmpeg exits normally on Ctrl-C, so without this the loop would carry on with the next file.
+  trap import_interrupted INT
   for f in "$@"; do
     import_one "$f" || failed=1
   done
   return $failed
 }
 
+# Ctrl-C during --import: a half-read file is dropped (the original is still there, and --recover
+# would save it cut short); once it's fully read, the session is kept for --recover.
+import_interrupted() {
+  trap - INT
+  stop_jobs
+  echo >&2
+  if [[ -n "$READING" ]]; then
+    rm -rf "$READING"
+    echo "Import stopped." >&2
+  elif [[ -n "$IMPORTING" && -d "$IMPORTING" ]]; then
+    echo "Import stopped. To finish this file, run: record-meeting --recover" >&2
+  else
+    echo "Import stopped." >&2
+  fi
+  exit 130
+}
+
 import_one() {
   local f="$1" name when epoch="" STAMP root BASE S n=2
   [[ -f "$f" ]] || { echo "Not a file: $f" >&2; return 1; }
-  name="${NAME:-$(basename "${f%.*}")}"
+  name="$(basename "$f")"; name="${NAME:-${name%.*}}"
   name="${name//[\/ ]/-}"; while [[ "$name" == -* ]]; do name="${name#-}"; done
   [[ -n "$name" ]] || name=imported
   # When it was recorded: the file's creation_time tag (UTC), else its modification time.
@@ -396,6 +545,7 @@ import_one() {
   [[ -e "$BASE.m4a" ]] && BASE="$root/${STAMP}_${name}"
   while [[ -e "$BASE.m4a" ]]; do BASE="$root/${STAMP}_${name}-$n"; n=$((n + 1)); done
   S="$(mktemp -d "$SESSIONS/${STAMP}_${name}.XXXXXX")"
+  READING="$S"; IMPORTING="$S"
   echo $$ > "$S/pid"
   [[ $CONTROL == 1 ]] && printf '@session\t%s\n' "$S" >&2
   {
@@ -409,8 +559,10 @@ import_one() {
   if ! "${FF[@]}" -i "$f" -map 0:a:0 -vn -c:a pcm_s16le "$S/mic.caf"; then
     echo "Couldn't read audio from $f" >&2
     rm -rf "$S"
+    READING=""
     return 1
   fi
+  READING=""
   if ! finalize "$S"; then
     echo "Transcribing $(basename "$f") failed. To retry, fix the issue and run: record-meeting --recover" >&2
     return 1
@@ -609,6 +761,21 @@ main() {
   BASE="$root/${STAMP%??}_${NAME}"
   [[ -e "$BASE.m4a" ]] && BASE="$root/${STAMP}_${NAME}"   # two recordings in the same minute
   S="$SESSIONS/${STAMP}_${NAME}"
+  SERVER_PID="" TOPICS_PID="" LLM_PID="" ASK_PID=""
+  cleanup() {
+    local p
+    for p in $SERVER_PID $TOPICS_PID $LLM_PID $ASK_PID; do kill "$p" 2>/dev/null || true; done
+  }
+  trap cleanup EXIT
+  # Interrupted while still setting up (Ctrl-C, or Cancel in the app): nothing is recorded yet,
+  # so don't leave an empty session behind for --recover to trip over.
+  cancel_setup() {
+    cleanup
+    if ! ls "$S"/*.caf >/dev/null 2>&1; then rm -rf "$S"; fi
+    echo "Cancelled." >&2
+    exit 130
+  }
+  trap cancel_setup INT
   mkdir -p "$S"
   echo $$ > "$S/pid"
   [[ $CONTROL == 1 ]] && printf '@session\t%s\n' "$S" >&2
@@ -617,17 +784,11 @@ main() {
     printf 'KEEP=%q\nTRANSCRIBE=%q\nSPEAKERS=%q\nDENOISE=%q\nDIARIZE=%q\nNOTES=%q\nINPERSON=%q\n' "$KEEP" "$TRANSCRIBE" "$SPEAKERS" "$DENOISE" "$DIARIZE" "$NOTES" "$INPERSON"
   } > "$S/session.env"
 
-  SERVER_PID="" TOPICS_PID="" LLM_PID="" ASK_PID=""
-  cleanup() {
-    local p
-    for p in $SERVER_PID $TOPICS_PID $LLM_PID $ASK_PID; do kill "$p" 2>/dev/null || true; done
-  }
-  trap cleanup EXIT
-
   CAPTURE_ARGS=()
   [[ $CONTROL == 1 ]] && CAPTURE_ARGS+=(--control)
   (( NOTES )) && CAPTURE_ARGS+=(--mic-only)
   (( INPERSON )) && CAPTURE_ARGS+=(--in-person)
+  (( LIVE && DIARIZE )) && ensure_emb_model
   if (( LIVE && DIARIZE )) && [[ -x "$DIARIZE_PY" && -f "$EMB_MODEL" ]]; then
     CAPTURE_ARGS+=(--live-speakers "$DIARIZE_PY" "$DIR/live_speakers.py" "$EMB_MODEL" "${SPEAKERS:-0}")
   fi
@@ -655,6 +816,7 @@ main() {
   trap ':' INT
   # Keep the Mac from idle-sleeping mid-meeting; exits with this script.
   caffeinate -i -w $$ 2>/dev/null &
+  [[ $CONTROL == 1 ]] && printf '@capture\n' >&2
   "$BIN" ${CAPTURE_ARGS[@]+"${CAPTURE_ARGS[@]}"} "$S" || true
   cleanup; SERVER_PID="" TOPICS_PID="" LLM_PID="" ASK_PID=""
 
@@ -672,5 +834,13 @@ main() {
     exit 1
   fi
 }
+
+# Run from the app, become a process group of our own, so that Cancel during setup can interrupt
+# this script together with whatever it's waiting on (a download, a compile), as Ctrl-C does in
+# a terminal.
+if [[ $CONTROL == 1 && -z "${MEETING_OWN_GROUP:-}" && -x /usr/bin/perl ]]; then
+  export MEETING_OWN_GROUP=1
+  exec /usr/bin/perl -e 'setpgrp(0, 0); exec { $ARGV[0] } @ARGV or exit 127' "$0" "$@"
+fi
 
 main "$@"; exit $?

@@ -247,6 +247,8 @@ Bookmarks:
 | `TOPICS_MODEL` | `haiku` (default), `sonnet`, or a model id |
 | `TOPICS_LOCAL_MODEL` | local engine: a `.gguf` path or Hugging Face repo, default `ggml-org/gemma-3-1b-it-GGUF` |
 | `TOPICS_INTERVAL` | seconds between topic updates, default 20 (45 for local) |
+| `MEETING_PARALLEL=0` | transcribe one track at a time. By default both tracks are transcribed at once, with speaker separation running alongside; switch that off on a Mac that's short on memory |
+| `MEETING_THREADS` | threads for speaker separation (default: one per performance core, up to 8) |
 | `MEETING_DENOISE_MODEL` | path to an RNNoise `.rnnn` model to use instead of the FFT denoiser |
 
 ## Engines
@@ -335,6 +337,8 @@ is `ask.log` in the session dir while recording.
   speech regions found by Silero VAD into sentence-level timestamps; `serve` keeps the model loaded
   for live subtitles. Compiled automatically on first use.
 - `record-meeting` — wrapper: session management, ffmpeg mixing / denoising, transcription, recovery.
+  After a call, both tracks are transcribed at the same time and speaker separation runs alongside
+  them, so the wait is about as long as the slowest of the three, not their sum.
 - `gui.swift` — the Mac app (SwiftUI, in kobo.ngo's design language). It runs `record-meeting` with
   `MEETING_CONTROL=1`. The capture helper then skips the TUI, writes its state to `status.json` in the
   session dir ten times a second, and takes commands (`mute`, `mic <id>`, `bookmark`, `stop`, …) on
@@ -352,7 +356,12 @@ is `ask.log` in the session dir while recording.
 - `ask.py` — with `-a`, answers the questions the TUI appends to `ask-q.jsonl`, streaming each
   answer into `ask.json` for the TUI and logging it to `ask.txt`. Shares the Claude client in `topics.py`.
 - `diarize.py` — optional speaker diarization with [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)
-  (pyannote segmentation + speaker embeddings), run in its own venv.
+  (pyannote segmentation + CAM++ speaker embeddings trained on VoxCeleb), run in its own venv.
+  The clustering threshold is tuned per voice model: on excerpts of real earnings calls the
+  library's default split one voice into several speakers, and the tuned value brought the share
+  of speech given to the wrong speaker from 37% to 8%. Passing the number of speakers (`-s N`)
+  is still the most reliable. Installs from before 0.3 download the new voice model (30 MB) the
+  first time speakers are separated, and fall back to the old one when offline.
 
 ## Notes
 

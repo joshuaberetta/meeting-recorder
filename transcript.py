@@ -156,14 +156,15 @@ def assign_speakers(them_segs, path, label="Them"):
         return
     order = {}
     for seg in them_segs:
-        best, best_ov = None, 0
+        # The speaker it overlaps most; a line outside every turn (a short "yeah" the speaker
+        # model skipped) goes to whoever spoke nearest to it, so no line is left without a number.
+        best, best_ov = None, None
         for s, e, spk in turns:
-            ov = min(e, seg["end"]) - max(s, seg["start"])
-            if ov > best_ov:
+            ov = min(e, seg["end"]) - max(s, seg["start"])   # negative: the gap between them
+            if best_ov is None or ov > best_ov:
                 best, best_ov = spk, ov
-        if best is not None:
-            order.setdefault(best, len(order) + 1)
-            seg["label"] = f"{label} {order[best]}"
+        order.setdefault(best, len(order) + 1)
+        seg["label"] = f"{label} {order[best]}"
 
 
 def main():

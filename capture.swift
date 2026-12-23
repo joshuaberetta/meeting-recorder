@@ -1108,6 +1108,7 @@ final class UI {
     // Meeting-app mute sync.
     private let watcher = MeetingMuteWatcher()
     private var syncEnabled = true
+    private var syncStarted = false   // the call watcher is running (it isn't with --no-mute-sync)
     private var meeting: MeetingMuteWatcher.Status = .noMeeting
     // "You're talking while muted" detector.
     private var talkScore = 0
@@ -1429,6 +1430,7 @@ final class UI {
     }
 
     func startMuteSync() {
+        syncStarted = true
         watcher.onChange = { [weak self] status in
             guard let self else { return }
             self.meeting = status
@@ -1636,7 +1638,10 @@ final class UI {
         let arg = parts.count > 1 ? parts[1] : ""
         switch cmd {
         case "mute": setMuted(arg == "toggle" ? !recorder.micMuted : arg != "off", reason: nil)
-        case "sync" where !micOnly: if (arg != "off") != syncEnabled { toggleSync() }
+        case "sync" where !micOnly:
+            // Started with mute sync off: the watcher isn't running yet, so start it, then switch on.
+            if arg != "off", !syncStarted { syncEnabled = false; startMuteSync() }
+            if (arg != "off") != syncEnabled { toggleSync() }
         case "mic":
             refreshDevices(force: true)
             if let d = inputs.first(where: { $0.uid == arg }) { apply(d, .mic) } else { flash("That mic isn't connected", warn: true) }
@@ -1664,8 +1669,8 @@ final class UI {
         let status: [String: Any] = [
             "elapsed": recorder.elapsed() ?? now.timeIntervalSince(start),
             "muted": recorder.micMuted,
-            "sync": syncEnabled && !noMuteSync,
-            "sync_label": noMuteSync ? "" : syncLabel,
+            "sync": syncEnabled && syncStarted,
+            "sync_label": syncStarted ? syncLabel : "",
             "meeting_app": app,
             "meeting_muted": appMuted,
             "mic": micName,

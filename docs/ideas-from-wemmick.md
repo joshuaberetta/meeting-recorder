@@ -70,6 +70,7 @@ quit (`mac/Sources/Wemmick/Updates.swift`).
    voice to the profile. We already have the speaker-embedding model the live labels use. What's
    missing is storing profiles and a screen for naming speakers.
 7. **Transcribe an existing recording** dropped on the window, from a phone or a dictaphone.
+   Done in 0.2: **Import a file…** in the app, `record-meeting --import` in the terminal.
 
 ## Not taking
 

@@ -413,7 +413,9 @@ final class ShellEnv: ObservableObject {
     }
 
     /// The environment for record-meeting: the shell's, plus the app's settings.
-    func launchEnvironment(control: Bool = true) -> [String: String] {
+    /// `claude`: whether this run talks to Claude (live topics or questions). Only then does it
+    /// get the API key saved in Settings, so ffmpeg, the recognizer, brew and the rest never see it.
+    func launchEnvironment(control: Bool = true, claude: Bool = false) -> [String: String] {
         var e = vars
         if control { e["MEETING_CONTROL"] = "1" }
         e["TERM"] = "dumb"
@@ -425,7 +427,7 @@ final class ShellEnv: ObservableObject {
         }
         if d.bool(forKey: "keepFillers") { e["KEEP_FILLERS"] = "1" }
         // An API key saved in Settings: use the Claude API unless an engine was picked.
-        if let key = Keychain.apiKey {
+        if claude, let key = Keychain.apiKey {
             e["ANTHROPIC_API_KEY"] = key
             if (d.string(forKey: "topicsEngine") ?? "").isEmpty && vars["TOPICS_ENGINE"] == nil { e["TOPICS_ENGINE"] = "anthropic" }
         }
@@ -652,20 +654,33 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// The command that's running. Held here as well as in `tool`, so that hiding its sheet
+    /// (which clears `tool`) doesn't drop it before it finishes.
+    private var activeTool: ToolRun?
+
     func runTool(_ title: String, _ args: [String], executable: URL? = nil, showResult: Bool = false) {
-        guard tool == nil || tool?.running == false else { return }
+        if showRunningTool() { return }   // one at a time
         let t = ToolRun(title: title)
         t.onFinish = { [weak self, weak t] in
             guard let self else { return }
+            if self.activeTool === t { self.activeTool = nil }
             self.library.refresh(self.env)
             self.env.checkTools()
             if showResult, let base = t?.done.last { self.selection = .recording(base.path) }
         }
+        activeTool = t
         tool = t
         t.start(script: executable ?? env.script, args: args, env: env.launchEnvironment())
     }
 
     var toolBusy: Bool { tool?.running == true }
+
+    /// If a command is still running behind a hidden sheet, show it again. True if there was one.
+    private func showRunningTool() -> Bool {
+        guard let current = activeTool, current.running else { return false }
+        tool = current
+        return true
+    }
 
     /// Files record-meeting --import can read: audio, or video with a soundtrack (Zoom's .mp4).
     static func importable(_ url: URL) -> Bool {
@@ -674,7 +689,7 @@ final class AppModel: ObservableObject {
     }
 
     func pickImport() {
-        guard !toolBusy else { return }
+        guard !toolBusy, !showRunningTool() else { return }
         let panel = NSOpenPanel()
         panel.title = "Import audio files"
         panel.prompt = "Choose"
@@ -688,7 +703,7 @@ final class AppModel: ObservableObject {
     /// Files dropped on the window. True if any of them can be imported.
     func offerImport(_ urls: [URL]) -> Bool {
         let ok = urls.filter(Self.importable)
-        guard !ok.isEmpty, !toolBusy, importing == nil else { return false }
+        guard !ok.isEmpty, !toolBusy, importing == nil, !showRunningTool() else { return false }
         importing = ok
         return true
     }
@@ -1031,6 +1046,8 @@ final class Recorder: ObservableObject {
     var onFinish: (() -> Void)?
 
     private var proc: Process?
+    private var helperStarted = false   // the script said it's launching the capture helper
+    private var cancelled = false       // Cancel was pressed while it was still setting up
     private var input: FileHandle?
     private var logReader: FileHandle?
     private var logBuf = Data()
@@ -1069,7 +1086,7 @@ final class Recorder: ObservableObject {
         let p = Process()
         p.executableURL = env.script
         p.arguments = options.arguments(name: name)
-        p.environment = env.launchEnvironment()
+        p.environment = env.launchEnvironment(claude: options.topics || options.ask)
         p.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
         let pipe = Pipe()
         p.standardInput = pipe
@@ -1097,12 +1114,15 @@ final class Recorder: ObservableObject {
     }
 
     func stop() {
-        if sessionDir == nil || phase == .starting && meters.status == nil {
-            send("stop")
-            if sessionDir == nil { proc?.interrupt() }   // still setting up: nothing to save yet
-        } else {
-            send("stop")
-        }
+        send("stop")
+        guard phase == .starting, let p = proc else { return }
+        readLog()   // so helperStarted is current
+        guard !helperStarted else { return }   // the helper reads "stop" and saves what it has
+        // Still setting up (a model download, a compile): nothing is recorded yet, so end the
+        // script and whatever it's waiting on. In control mode record-meeting runs in its own
+        // process group; it removes its empty session folder on the way out.
+        cancelled = true
+        if kill(-p.processIdentifier, SIGINT) != 0 { p.interrupt() }
     }
 
     func bookmark(at ms: Int, note: String) {
@@ -1132,6 +1152,7 @@ final class Recorder: ObservableObject {
         steps = []; saved = []; savedBase = nil; output = []; sessionDir = nil
         meters.status = nil
         logBuf = Data(); liveBuf = Data(); liveReader = nil; logReader = nil; mtimes = [:]; nextAskID = 1
+        helperStarted = false; cancelled = false
     }
 
     private func fail(_ message: String) {
@@ -1171,6 +1192,7 @@ final class Recorder: ObservableObject {
         let parts = line.components(separatedBy: "\t")
         switch parts[0] {
         case "@session" where parts.count > 1: sessionDir = URL(fileURLWithPath: parts[1])
+        case "@capture": helperStarted = true
         case "@saving": phase = .saving
         case "@step" where parts.count > 1: steps.append(parts[1])
         case "@saved" where parts.count > 2: saved.append(SavedFile(label: parts[1], url: URL(fileURLWithPath: parts[2])))
@@ -1237,8 +1259,13 @@ final class Recorder: ObservableObject {
         try? input?.close(); input = nil
         proc = nil
         logReader = nil
-        phase = code == 0 && !saved.isEmpty ? .done : .failed
-        if phase == .done, !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
+        if cancelled && saved.isEmpty {
+            phase = .idle   // cancelled before anything was recorded: back to the start screen
+            reset()
+        } else {
+            phase = code == 0 && !saved.isEmpty ? .done : .failed
+            if phase == .done, !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
+        }
         onFinish?()
     }
 }
@@ -1370,27 +1397,40 @@ final class ToolRun: ObservableObject, Identifiable {
 
     init(title: String) { self.title = title }
 
+    private var reader: FileHandle?
+    private var timer: Timer?
+    private var buf = Data()
+
     func start(script: URL, args: [String], env: [String: String]) {
+        // Output goes to a file rather than a pipe, so an import or install carries on if the
+        // app quits (with a pipe its next line of output would have nowhere to go).
+        let logs = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Meeting Recorder")
+        try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd_HHmmss"
+        let logURL = logs.appendingPathComponent("\(f.string(from: Date()))_tool.log")
+        FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        guard let writer = try? FileHandle(forWritingTo: logURL), let reader = try? FileHandle(forReadingFrom: logURL) else {
+            lines.append("Couldn't create a log file in \(logs.path).")
+            running = false
+            return
+        }
         let p = Process()
         p.executableURL = script
         p.arguments = args
         p.environment = env
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
+        p.standardOutput = writer
+        p.standardError = writer
         p.standardInput = FileHandle.nullDevice
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
-            let d = h.availableData
-            guard !d.isEmpty else { h.readabilityHandler = nil; return }
-            let s = String(decoding: d, as: UTF8.self)
-            Task { @MainActor in self?.append(s) }
-        }
         p.terminationHandler = { [weak self] proc in
             let code = proc.terminationStatus
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 200_000_000)   // let the last output arrive
                 guard let self else { return }
-                if !self.partial.isEmpty { self.lines.append(Self.pretty(self.partial)); self.partial = "" }
+                self.timer?.invalidate(); self.timer = nil
+                self.read()
+                if !self.buf.isEmpty { self.append(String(decoding: self.buf, as: UTF8.self)); self.buf = Data() }
+                if !self.partial.isEmpty { self.addLine(self.partial, progress: false); self.partial = "" }
+                self.reader = nil
                 self.running = false
                 self.code = code
                 self.onFinish?()
@@ -1399,18 +1439,49 @@ final class ToolRun: ObservableObject, Identifiable {
         do { try p.run() } catch {
             lines.append("Couldn't run \(script.path): \(error.localizedDescription)")
             running = false
+            return
+        }
+        try? writer.close()
+        self.reader = reader
+        timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.read() }
         }
     }
 
+    private func read() {
+        guard let h = reader, let data = try? h.readToEnd(), !data.isEmpty else { return }
+        buf.append(data)
+        // Only whole lines, so a character split across two reads isn't garbled.
+        guard let end = buf.lastIndex(where: { $0 == 10 || $0 == 13 }) else { return }
+        append(String(decoding: buf[buf.startIndex...end], as: UTF8.self))
+        buf.removeSubrange(buf.startIndex...end)
+    }
+
+    /// "\n" ends a line; "\r" (a progress bar redrawing itself) ends one that the next replaces.
     private func append(_ s: String) {
-        partial += s.replacingOccurrences(of: "\r", with: "\n")
-        while let nl = partial.firstIndex(of: "\n") {
-            let line = String(partial[..<nl])
-            partial = String(partial[partial.index(after: nl)...])
-            if line.hasPrefix("@done\t") { done.append(URL(fileURLWithPath: String(line.dropFirst(6)))) }
-            let p = Self.pretty(line)
-            if !p.trimmingCharacters(in: .whitespaces).isEmpty { lines.append(p) }
+        for ch in s {
+            if ch == "\n" || ch == "\r\n" {
+                addLine(partial, progress: false); partial = ""
+            } else if ch == "\r" {
+                addLine(partial, progress: true); partial = ""
+            } else {
+                partial.append(ch)
+            }
         }
+    }
+
+    private var overwrite = false   // the last line shown is a progress line: the next one replaces it
+
+    private func addLine(_ line: String, progress: Bool) {
+        if line.hasPrefix("@done\t") { done.append(URL(fileURLWithPath: String(line.dropFirst(6)))) }
+        let p = Self.pretty(line)
+        guard !p.trimmingCharacters(in: .whitespaces).isEmpty else {
+            if !progress { overwrite = false }
+            return
+        }
+        if overwrite, !lines.isEmpty { lines[lines.count - 1] = p } else { lines.append(p) }
+        overwrite = progress
+        if lines.count > 500 { lines.removeFirst(lines.count - 500) }
     }
 
     private static func pretty(_ raw: String) -> String {
@@ -2195,7 +2266,7 @@ func highlighted(_ text: String, _ query: String) -> AttributedString {
 private struct SubtitlesTile: View {
     @EnvironmentObject private var rec: Recorder
     @EnvironmentObject private var bus: Bus
-    @ObservedObject var meters: Meters
+    let meters: Meters   // only passed on to LiveStatusText: observing it here would redraw every subtitle 10x a second
     @State private var query = ""
     @State private var match = 0          // index into matches
     @State private var following = true
@@ -2494,7 +2565,7 @@ private struct AskRow: View {
 private struct BookmarksTile: View {
     @EnvironmentObject private var rec: Recorder
     @EnvironmentObject private var bus: Bus
-    @ObservedObject var meters: Meters
+    let meters: Meters
     var grows = false
     @State private var draftMs: Int?
     @State private var note = ""
@@ -2689,6 +2760,7 @@ struct RecordingDetail: View {
     @StateObject private var player = Player()
     @State private var tab = FileKind.transcript
     @State private var text = ""
+    @State private var rows: [StampedText.Row] = []   // parsed once per file, not on every playback tick
 
     private var tabs: [FileKind] { FileKind.readable.filter { item.files[$0] != nil } }
 
@@ -2726,7 +2798,7 @@ struct RecordingDetail: View {
             } else {
                 ScrollView {
                     if tab == .transcript || tab == .subtitles || tab == .bookmarks {
-                        StampedText(text: text) { player.seek(Double($0), play: true) }
+                        StampedText(rows: rows) { player.seek(Double($0), play: true) }
                     } else {
                         Text(text).font(KFont.body(14)).foregroundStyle(K.text).lineSpacing(4).textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2750,6 +2822,7 @@ struct RecordingDetail: View {
 
     private func load() {
         text = item.files[tab].flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+        rows = tab == .transcript || tab == .subtitles || tab == .bookmarks ? StampedText.parse(text) : []
     }
 }
 
@@ -2783,12 +2856,12 @@ private struct StampedText: View {
         let speaker: String
         var text: String
     }
-    let text: String
+    let rows: [Row]
     let seek: (Int) -> Void
 
     private static let labels: Set<String> = ["You", "Them", "Room", "Speaker", "★"]
 
-    private var rows: [Row] {
+    static func parse(_ text: String) -> [Row] {
         var out: [Row] = []
         for raw in text.components(separatedBy: "\n") {
             let line = raw.trimmingCharacters(in: .whitespaces)
@@ -2797,7 +2870,7 @@ private struct StampedText: View {
                 var speaker = "", body = rest
                 if let c = rest.range(of: ": ") {
                     let s = String(rest[..<c.lowerBound])
-                    if let first = s.split(separator: " ").first, Self.labels.contains(String(first)), s.split(separator: " ").count <= 2 {
+                    if let first = s.split(separator: " ").first, labels.contains(String(first)), s.split(separator: " ").count <= 2 {
                         speaker = s; body = String(rest[c.upperBound...])
                     }
                 }
@@ -2812,7 +2885,6 @@ private struct StampedText: View {
     }
 
     var body: some View {
-        let rows = rows
         LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(rows) { r in
                 let prev = r.id > 0 ? rows[r.id - 1] : nil
